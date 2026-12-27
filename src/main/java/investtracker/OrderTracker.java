@@ -9,15 +9,61 @@ import static investtracker.Paint.*;
 
 /** Client-thread ledger. Market snapshots affect advice only, never a personal fill. */
 final class OrderTracker implements AutoCloseable {
+    // A menu refresh may beat the corresponding system message. Match only
+    // newly observed quantities on the same order, once, within this session.
+    private static final long CLAIM_REORDER_MS=5_000;
+    private record MenuClaim(int quantity,long time){}
     static final class Order {
         String id=UUID.randomUUID().toString(),item="",product="",portfolio="",planId="",source="",state="ACTIVE";
         boolean buy,exact;
         transient boolean outbid,continuous;
         int quantity,filled=-1,claimed,claimedMinimum;
+        private transient Deque<MenuClaim> pendingClaims;
         double price=-1,cost=-1,peak;
         long started,updated,completed;
         boolean active(){return state.equals("ACTIVE")||state.equals("FILLED");}
         boolean open(){return active()||state.equals("UNKNOWN");}
+        int knownClaims(){return Math.max(claimedMinimum,claimed);}
+        void observeClaims(int total,long now){
+            int increase=total-knownClaims();
+            if(increase>0){
+                if(pendingClaims==null)pendingClaims=new ArrayDeque<>();
+                expireClaims(now);
+                pendingClaims.add(new MenuClaim(increase,now));
+            }
+            if(total>=0)claimed=Math.max(total,knownClaims());
+        }
+        private void expireClaims(long now){
+            pendingClaims.removeIf(c->now<c.time()||now-c.time()>CLAIM_REORDER_MS);
+        }
+        // A single refresh can already include several transfers. Acknowledge
+        // whole chat events against the unacknowledged part of that total.
+        boolean menuCovers(int amount,long now){
+            if(pendingClaims==null)return false;
+            expireClaims(now);
+            for(var c:pendingClaims){
+                amount-=c.quantity();
+                if(amount<=0)return true;
+            }
+            return false;
+        }
+        void receiveClaim(int amount,long now){
+            // Session.accept still accounts for the actual transfer, even when
+            // the cumulative menu count already includes it.
+            if(menuCovers(amount,now)){
+                while(amount>0){
+                    MenuClaim first=pendingClaims.removeFirst();
+                    int used=Math.min(amount,first.quantity());
+                    if(used<first.quantity())
+                        pendingClaims.addFirst(new MenuClaim(first.quantity()-used,first.time()));
+                    amount-=used;
+                }
+            }
+            claimedMinimum=knownClaims()+amount;
+            if(claimed>=0||claimedMinimum==quantity)claimed=claimedMinimum;
+            filled=Math.max(filled,claimedMinimum);
+            if(claimed==quantity)state="CLAIMED";
+        }
     }
     record Event(long time,String text){}
     private record Journal(String order,Event event){}
@@ -177,7 +223,7 @@ final class OrderTracker implements AutoCloseable {
         Order o=new Order();
         o.item=e.item();o.quantity=e.quantity();o.price=e.price();o.buy=e.buy();o.product=product(o.item);
         if(e.kind()==SETUP){o.started=now;o.continuous=true;}
-        else o.claimed=e.claimed();
+        else o.claimed=-1; // scan applies the first cumulative reading below.
         if(!o.buy)o.cost=session.unitCost(o.item,o.quantity);
         rows.addFirst(o);return o;
     }
@@ -212,7 +258,7 @@ final class OrderTracker implements AutoCloseable {
                 continue;
             }
             if(!same(o,e))continue;
-            if(e.kind()==CLAIM && e.quantity()<=o.quantity-Math.max(o.claimedMinimum,o.claimed) ||
+            if(e.kind()==CLAIM && (e.quantity()<=o.quantity-o.knownClaims() || o.menuCovers(e.quantity(),now)) ||
                     e.kind()==CANCEL && o.filled>=0 && e.quantity()==o.quantity-o.filled ||
                     (e.kind()==FILLED||e.kind()==FLIP) && e.quantity()==o.quantity)possible.add(o);
         }
@@ -236,10 +282,7 @@ final class OrderTracker implements AutoCloseable {
                 o.filled=o.quantity;confirmed(o,now,"Чат","Заявка заполнена");
             }
             case CLAIM -> {
-                o.claimedMinimum=Math.max(o.claimedMinimum,o.claimed)+e.quantity();
-                if(o.claimed>=0||o.claimedMinimum==o.quantity)o.claimed=o.claimedMinimum;
-                o.filled=Math.max(o.filled,o.claimedMinimum);
-                if(o.claimed==o.quantity)o.state="CLAIMED";
+                o.receiveClaim(e.quantity(),now);
                 confirmed(o,now,"Получение","Получено ×"+number(e.quantity()));
                 if(o.state.equals("CLAIMED"))alerts.send(Alerts.Kind.SLOT,o,o.item,now);
             }
@@ -294,7 +337,7 @@ final class OrderTracker implements AutoCloseable {
             if(e.filled()>=0&&e.filled()<o.filled)continue;
             int count=e.filled();
             if(count<0&&e.claimable()>=0&&o.continuous&&o.claimed>=0)count=o.claimed+e.claimable();
-            if(count>o.quantity||count>=0&&count<Math.max(o.filled,Math.max(o.claimed,o.claimedMinimum)))continue;
+            if(count>o.quantity||count>=0&&count<Math.max(o.filled,o.knownClaims()))continue;
             if(count<0&&o.filled>0)continue;
             boolean unchanged=o.updated!=0 && o.source.equals("Manage Orders")&&
                     o.filled==count && (e.claimed()<0||e.claimed()<=o.claimed) &&
@@ -304,7 +347,7 @@ final class OrderTracker implements AutoCloseable {
                 continue;
             }
             o.price=e.price();
-            if(e.claimed()>=o.claimedMinimum)o.claimed=Math.max(o.claimed,e.claimed());
+            if(e.claimed()>=o.claimedMinimum)o.observeClaims(e.claimed(),now);
             else if(count==0)o.claimed=0;
             int before=o.filled;
             o.filled=count;

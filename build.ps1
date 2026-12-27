@@ -15,7 +15,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $Cache = [IO.Path]::GetFullPath($Cache)
-$outputName = 'InvestTracker-0.3.0-beta.1+mc26.3.jar'
+$outputName = 'InvestTracker-0.3.0-beta.2+mc26.3.jar'
 
 function Get-InvestTrackerJdk {
     $pathJavac = Get-Command javac.exe -CommandType Application -ErrorAction SilentlyContinue |

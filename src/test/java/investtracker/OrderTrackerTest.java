@@ -74,6 +74,96 @@ public final class OrderTrackerTest {
         assert t.error.isEmpty():t.error;
     }
 
+    // BUG-001: a cumulative menu reading and an incremental chat message
+    // can describe the same transfer. The ledger must not book it twice.
+    private static void delayedClaim(OrderTracker t,Settings settings,Session session,boolean menuFirst){
+        t.detect(menuFirst?"mango":"orange",true);
+        var portfolio=plan("Выдача");
+        assert settings.afk.save(portfolio);
+        t.message(BUY,NOW);
+        var o=t.orders().getFirst();
+        var snapshot=OrderParser.row("Your Bazaar Orders","BUY Coal",List.of("By: Alex","Order amount: 1,000x",
+                "Filled: 200/1k (20%)","Price per unit: 4 coins","Claimed: 200x"),1,"Alex");
+        String claim="[Bazaar] Claimed 200x Coal worth 800 coins bought for 4 each!";
+        if(menuFirst)t.scan(List.of(snapshot),NOW+200);
+        t.message(claim,NOW+300);session.accept(claim,NOW+300);
+        t.scan(List.of(snapshot),NOW+500);
+        assert o.filled==200 && o.claimed==200 && o.claimedMinimum==200;
+        assert portfolio.rows.getFirst().filled==200 && o.active() && t.slots()==1;
+        assert t.store.count(t.profile,"transactions")==1 && session.unitCost("Coal",200)==4;
+        assert session.unitCost("Coal",201)<0 && session.snapshot(false,NOW+500).profit()==0;
+        assert t.alerts.notices.stream().noneMatch(n->n.kind==FILLED||n.kind==READY||n.kind==SLOT);
+        // Another real transfer of the same size must still count, even without a fresh menu.
+        t.message(claim,NOW+700);session.accept(claim,NOW+700);
+        t.scan(List.of(snapshot),NOW+800);
+        assert o.filled==400 && o.claimed==400 && portfolio.rows.getFirst().filled==400;
+        t.reload();
+        var stored=t.orders().getFirst();
+        assert stored.claimed==400 && stored.filled==400 && stored.id.equals(o.id);
+        assert t.store.count(t.profile,"transactions")==2 && session.unitCost("Coal",400)==4;
+        assert t.error.isEmpty():t.error;
+    }
+
+    private static void claimEdges(OrderTracker t){
+        t.detect("peach",true);
+        t.message("[Bazaar] Sell Offer Setup! 1,000x Coal for 5,000 coins.",NOW);
+        var offer=t.orders().getFirst();
+        var sell=OrderParser.row("Your Bazaar Orders","SELL Coal",List.of("Offer amount: 1,000x",
+                "Filled: 800/1k (80%)","Price per unit: 5 coins","Claimed: 800x"),3,"Alex");
+        t.scan(List.of(sell),NOW+100);
+        // Acknowledging 800 is valid even though only 200 remain.
+        t.message("[Bazaar] Claimed 3,950 coins from selling 800x Coal at 5 each!",NOW+500);
+        assert offer.claimed==800 && offer.filled==800 && t.alerts.notices.isEmpty();
+        t.message("[Bazaar] Claimed 987.5 coins from selling 200x Coal at 5 each!",NOW+600);
+        assert offer.state.equals("CLAIMED") && t.slots()==0;
+        assert t.alerts.notices.stream().filter(n->n.kind==SLOT).count()==1;
+
+        t.detect("berry",true);
+        t.message(BUY,NOW);
+        var o=t.orders().getFirst();
+        var half=new OrderParser.Event(OrderParser.Kind.SNAPSHOT,true,"Coal",1000,500,500,4,-1,1);
+        t.scan(List.of(half),NOW+100);
+        String claim="[Bazaar] Claimed 500x Coal worth 2,000 coins bought for 4 each!";
+        t.message(claim,NOW+500);
+        assert o.filled==500 && o.claimed==500 && o.active() && t.alerts.notices.isEmpty();
+        t.scan(List.of(half),NOW+700);
+        t.message(claim,NOW+800);
+        assert o.state.equals("CLAIMED") && o.claimed==1000;
+
+        t.detect("papaya",true);
+        t.message(BUY,NOW);
+        t.scan(List.of(half),NOW+100);
+        t.scan(List.of(half),NOW+9900);
+        t.message(claim,NOW+10000);
+        assert t.orders().getFirst().claimed==1000; // repeated polls do not extend matching
+    }
+
+    private static void combinedClaims(OrderTracker t,Settings settings,Session session){
+        t.detect("plum",true);
+        var portfolio=plan("Две выдачи");
+        assert settings.afk.save(portfolio);
+        t.message(BUY,NOW);
+        var o=t.orders().getFirst();
+        var half=OrderParser.row("Your Bazaar Orders","BUY Coal",List.of("Order amount: 1,000x",
+                "Filled: 500/1k (50%)","Price per unit: 4 coins","Claimed: 500x"),1,"Alex");
+        t.scan(List.of(half),NOW+500);
+        // Both transfers are included in the same cumulative reading.
+        for(int n:new int[]{200,300}){
+            long at=NOW+3L*n;
+            String claim="[Bazaar] Claimed "+n+"x Coal worth "+(4*n)+" coins bought for 4 each!";
+            t.message(claim,at);session.accept(claim,at);
+            t.scan(List.of(half),at+50);
+            assert o.claimed==500 && o.filled==500 && o.state.equals("ACTIVE");
+            assert t.slots()==1 && portfolio.rows.getFirst().filled==500;
+        }
+        assert t.alerts.notices.stream().noneMatch(n->n.kind==FILLED||n.kind==READY||n.kind==SLOT);
+        t.reload();
+        var stored=t.orders().getFirst();
+        assert stored.claimed==500 && stored.filled==500;
+        assert t.store.count(t.profile,"transactions")==2 && session.unitCost("Coal",500)==4;
+        assert session.unitCost("Coal",501)<0 && session.snapshot(false,NOW+1500).profit()==0;
+    }
+
     private static void ambiguity(OrderTracker t,Settings settings){
         assert t.manualProfile("Banana");
         t.detect("apple",false);
@@ -197,6 +287,10 @@ public final class OrderTrackerTest {
             try(var t=new OrderTracker(settings,session,market)){
                 t.initialize(root);
                 active(t,settings,market);
+                delayedClaim(t,settings,session,true);
+                delayedClaim(t,settings,session,false);
+                claimEdges(t);
+                combinedClaims(t,settings,session);
                 ambiguity(t,settings);
                 splitPortfolio(t,settings,session);
                 directFlip(t,session);

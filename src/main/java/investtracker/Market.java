@@ -38,7 +38,7 @@ final class Market {
         if(http==null) http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(9))
                 .version(HttpClient.Version.HTTP_1_1).build();
         var request=HttpRequest.newBuilder(URI.create("https://api.hypixel.net/v2/"+path))
-            .timeout(Duration.ofSeconds(18)).header("User-Agent","InvestTracker/0.3.0-beta.1 (Fabric)").GET().build();
+            .timeout(Duration.ofSeconds(18)).header("User-Agent","InvestTracker/0.3.0-beta.2 (Fabric)").GET().build();
         var res=http.send(request,HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         if(res.statusCode()!=200)throw new IOException("HTTP "+res.statusCode());
         JsonObject o=JsonParser.parseString(res.body()).getAsJsonObject();
