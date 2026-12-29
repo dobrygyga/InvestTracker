@@ -95,6 +95,12 @@ public final class Session {
             }
         }finally{onTrade=listener;}
     }
+    /** Transfer a fully validated inventory without recording trades or invoking a prior profile's reset. */
+    synchronized void install(Session staged){
+        onTrade=null;onReset=null;reset();
+        current=bazaar=staged.bazaar;
+        auctions=staged.auctions;
+    }
     synchronized List<Trade> stock(){
         var result=new java.util.ArrayList<Trade>();
         for(boolean ah:new boolean[]{false,true}){
@@ -129,6 +135,14 @@ public final class Session {
         events.clear();
         current = bazaar = new Ledger();
         auctions = new Ledger();
+    }
+
+    static String tradeLine(String message,OrderParser.Event event){
+        if(message==null||message.length()>1024)return null;
+        String text=WHITESPACE.matcher(COLORS.matcher(message).replaceAll("").replace('\u00a0',' ')).replaceAll(" ").strip();
+        if(event!=null||INSTANT.matcher(text).matches()||CLAIM_SELL.matcher(text).matches()
+                ||BIN.matcher(text).matches()||COLLECT.matcher(text).matches())return text;
+        return null;
     }
 
     /** Unknown messages, sell notifications and unclaimed fills carry no cash flow. */

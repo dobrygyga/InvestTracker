@@ -23,6 +23,9 @@ final class WindowsAlerts implements AutoCloseable {
     }
     @Override public void close(){
         disabled=true;
+        dismiss();
+    }
+    void dismiss(){
         try{if(tray!=null)tray.close();}
         catch(RuntimeException | LinkageError ignored){}
         finally{tray=null;}

@@ -53,6 +53,7 @@ public final class InvestTracker implements ClientModInitializer {
         orders=new OrderTracker(settings,session,market);
         orders.initialize(FabricLoader.getInstance().getConfigDir().resolve("investtracker"));
         orders.alerts.output=this::notifyPlayer;
+        orders.onProfileChange=()->{hudTime=0;shown=List.of();windows.dismiss();};
         HudElementRegistry.addLast(id("alerts"),(g,dt)->{
             if(Minecraft.getInstance().gui.screen()==null)renderNotices(g,false);
         });
@@ -61,11 +62,11 @@ public final class InvestTracker implements ClientModInitializer {
         ClientTickEvents.END_CLIENT_TICK.register(mc->{
             if(!hypixel(mc))orders.disconnect();
             else if(mc.player!=null){
-                orders.connect(mc.player.getUUID().toString());
+                orders.connect(mc.player.getUUID().toString(),mc.getConnection());
                 long now=System.currentTimeMillis();
                 if(now>=pollAt){
                     pollAt=now+500;
-                    orders.detect(OrderScanner.profile(mc),false);
+                    orders.detect(OrderScanner.profile(mc,orders::tabConflict),false);
                     if(mc.gui.screen() instanceof ContainerScreen)
                         orders.scan(OrderScanner.scan(mc,()->orders.conflict(now)),now);
                     if(orders.watching()){
@@ -81,13 +82,10 @@ public final class InvestTracker implements ClientModInitializer {
         ClientReceiveMessageEvents.GAME.register((message,overlay)->{
             Minecraft mc=Minecraft.getInstance();
             if(!overlay && hypixel(mc)&&mc.player!=null){
-                orders.connect(mc.player.getUUID().toString());
+                orders.connect(mc.player.getUUID().toString(),mc.getConnection());
                 long now=System.currentTimeMillis();
                 String text=message.getString();
-                orders.detect(OrderParser.profile(text),true);
-                session.setBazaarTax(settings.tax(market.quad));
-                orders.message(text,now);
-                session.accept(text,now);
+                orders.receive(text,now,settings.tax(market.quad));
             }
         });
         ScreenEvents.AFTER_INIT.register((mc,screen,w,h)->{
@@ -296,6 +294,7 @@ public final class InvestTracker implements ClientModInitializer {
             dirty=true;return true;
         }
         @Override public boolean mouseDragged(MouseButtonEvent e,double dx,double dy){
+            if(generation!=orders.generation())return true;
             if(e.button()!=InputConstants.MOUSE_BUTTON_LEFT)return false;
             ui.afk.drag(localX(e.x()));ui.alertPanel.drag(localX(e.x()));dirty=true;return true;
         }
@@ -307,6 +306,7 @@ public final class InvestTracker implements ClientModInitializer {
             return true;
         }
         @Override public boolean keyPressed(KeyEvent event){
+            if(generation!=orders.generation())return true;
             dirty=true;
             if(event.key()==InputConstants.KEY_ESCAPE){ui.escape();setTextInput(ui.editing());return true;}
             if(key.matches(event) && (!ui.editing() ||
@@ -322,6 +322,7 @@ public final class InvestTracker implements ClientModInitializer {
             return this==overlay || super.keyPressed(event);
         }
         @Override public boolean charTyped(CharacterEvent event){
+            if(generation!=orders.generation())return true;
             if(!ui.editing())return false;
             if(event.isAllowedChatCharacter())ui.type(event.codepointAsString());
             dirty=true;return true;

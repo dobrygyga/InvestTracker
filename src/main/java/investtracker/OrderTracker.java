@@ -106,84 +106,158 @@ final class OrderTracker implements AutoCloseable {
     List<Order> orders(){return rows;}
     List<Event> events(String id){return history.getOrDefault(id,List.of());}
     int slots(){return (int)rows.stream().filter(Order::active).count();}
-    boolean watching(){return rows.stream().anyMatch(o->o.state.equals("ACTIVE"));}
-    Advice advice(Order o){return !o.needsReview&&o.state.equals("ACTIVE")?advice.get(o.id):null;}
-    private String account="";
-    private boolean manual;
-    void connect(String uuid){
-        if(account.equals(uuid))return;
-        account=uuid;manual=false;
-        change(uuid+":unknown");
+    boolean watching(){return observing()&&rows.stream().anyMatch(o->o.state.equals("ACTIVE"));}
+    Advice advice(Order o){return observing()&&!o.needsReview&&o.state.equals("ACTIVE")?advice.get(o.id):null;}
+    // The account is part of the profile key. A new connection or restore invalidates
+    // even callbacks whose displayed profile name happens to be the same.
+    record Context(long connection,String profile,long database,long generation){}
+    private String account="",candidate="";
+    private long connection;
+    private boolean manual,explicitProfile,disputed,loading;
+    private Context loaded;
+    private Object network;
+    Runnable onProfileChange=()->{};
+    Context context(){return new Context(connection,profile,store==null?-1:store.generation(),generation);}
+    boolean current(Context c){
+        return c!=null&&c.generation==generation&&c.connection==connection&&c.profile.equals(profile)
+                &&c.database==(store==null?-1:store.generation());
+    }
+    boolean ready(){return current(loaded)&&!loading&&error.isEmpty();}
+    boolean uncertain(){return disputed||profile.endsWith(":unknown");}
+    boolean observing(){return ready()&&!uncertain()&&!account.isEmpty();}
+    void connect(String uuid){connect(uuid,null);}
+    void connect(String uuid,Object channel){
+        if(account.equals(uuid)&&network==channel)return;
+        network=channel;account=uuid;
+        newConnection(uuid+":unknown");
     }
     void disconnect(){
         if(account.isEmpty())return;
-        account="";manual=false;change("local:offline");
+        network=null;account="";newConnection("local:offline");
+    }
+    private void newConnection(String scope){
+        connection++;pending.clear();overflow=false;
+        manual=explicitProfile=disputed=false;candidate="";
+        profile=scope;reload();
+    }
+    void tabConflict(){
+        if(!manual&&!account.isEmpty())dispute("");
+    }
+    private void dispute(String scope){
+        if(!disputed){advice.clear();alerts.visible.clear();onProfileChange.run();}
+        disputed=true;candidate=scope;
     }
     void detect(String name,boolean explicit){
         if(name==null||name.isBlank()||account.isEmpty()||manual&&!explicit)return;
-        if(!explicit&&profile.equals(account+":"+new StringBuilder(name.toLowerCase(Locale.ROOT)).reverse()))return;
-        if(explicit)manual=false;
-        change(account+":"+name.toLowerCase(Locale.ROOT));
+        name=name.strip().toLowerCase(Locale.ROOT);
+        if(name.equals("unknown"))return;
+        String scope=account+":"+name;
+        if(explicit){
+            manual=false;explicitProfile=true;
+        }else if(!profile.equals(scope)&&!profile.endsWith(":unknown")){
+            if(profile.equals(account+":"+new StringBuilder(name).reverse()))return;
+            // A stale Tab can stay visible for several polls after a server switch.
+            // For Tab-only detection require two consecutive readings of a new name.
+            if(explicitProfile||!scope.equals(candidate)){
+                dispute(scope);
+                return;
+            }
+        }
+        if(explicit||!scope.equals(profile)||ready())confirm(scope);
     }
     boolean manualProfile(String name){
         name=name.strip().toLowerCase(Locale.ROOT);
-        if(account.isEmpty()||!name.matches("[a-z0-9_]{1,24}( [a-z0-9_]{1,24})?"))return false;
-        manual=true;change(account+":"+name);
+        if(account.isEmpty()||name.equals("unknown")||!name.matches("[a-z0-9_]{1,24}( [a-z0-9_]{1,24})?"))return false;
+        manual=true;explicitProfile=false;confirm(account+":"+name);
         return true;
     }
-    private void change(String scope){
-        if(!profile.equals(scope)){
-            profile=scope;
-            reload();
+    private void confirm(String scope){
+        // Resolve only observations from this disagreement. A later visit to a
+        // different profile must never claim a pending trade by coincidence.
+        for(Pending p:pending){
+            if(p.target!=null||!manual&&!p.source.profile.equals(profile))continue;
+            if(p.source.profile.endsWith(":unknown")||p.source.profile.equals(scope)
+                    ||scope.equals(p.alternative)&&(manual||!explicitProfile))p.target=scope;
         }
+        if(disputed){refresh=true;onProfileChange.run();}
+        disputed=false;candidate="";
+        if(!profile.equals(scope)||!ready()&&!loading){
+            profile=scope;reload();
+        }else replay();
     }
-    void reload(){
-        generation++;
+    private void resetView(){
+        loaded=null;
         session.onReset=null;session.onTrade=null;session.reset();
         runId=UUID.randomUUID().toString();
         rows.clear();history.clear();advice.clear();recent.clear();lastMarket=0;alerts.reset();
-        if(store==null){settings.afk.bind(null,profile,false);return;}
-        try{
-            error="";
-            settings.afk.bind(store,profile,!profile.endsWith(":unknown")&&!profile.equals("local:offline"));
-            if(settings.afk.readError)throw new IllegalStateException();
-            for(var row:store.list(profile,"orders")){
-                Order o=JSON.fromJson(row.json(),Order.class);
-                if(!o.planId.isEmpty()&&settings.afk.saved.stream().noneMatch(p->p.id.equals(o.planId))){
-                    o.historicalPlanId=o.planId;o.historicalPortfolio=o.portfolio;
-                    o.planId="";o.portfolio="";
-                }
-                // A player could have changed orders offline. Wait for an observation.
-                if(o.state.equals("ACTIVE"))o.state="UNKNOWN";
-                rows.add(o);
+        settings.afk.install(null,profile,false,null);
+        onProfileChange.run();
+    }
+    Context beginLoad(){
+        generation++;loading=true;resetView();
+        Context request=context();
+        pending.removeIf(p->p.source.database()!=request.database());
+        if(store!=null)error="";
+        return request;
+    }
+    void reload(){
+        Context request=beginLoad();
+        if(store==null||profile.endsWith(":unknown")){
+            loading=false;return;
+        }
+        try{publish(request,store.loadProfile(request.profile()));}
+        catch(RuntimeException failure){loadFailed(request);}
+    }
+    void loadFailed(Context request){
+        if(!current(request)||!loading)return;
+        resetView();loading=false;
+        error="Данные профиля недоступны • выбери профиль ещё раз";
+    }
+    // Called on the client thread. No callbacks or visible rows until the entire
+    // snapshot has been decoded and the original request is still current.
+    void publish(Context request,OrderRecords.Profile data){
+        if(!current(request)||!loading)return;
+        Session inventory=new Session();
+        inventory.restoreStock(data.stock);
+        for(Order o:data.orders){
+            if(o.state.equals("ACTIVE"))o.state="UNKNOWN";
+        }
+        if(!current(request))return;
+        settings.afk.install(store,profile,!account.isEmpty(),data.plans);
+        if(settings.afk.readError){loadFailed(request);return;}
+        for(Order o:data.orders){
+            if(!o.planId.isEmpty()&&settings.afk.saved.stream().noneMatch(p->p.id.equals(o.planId))){
+                o.historicalPlanId=o.planId;o.historicalPortfolio=o.portfolio;
+                o.planId="";o.portfolio="";
             }
-            for(var row:store.list(profile,"events",5000)){
-                Journal j=JSON.fromJson(row.json(),Journal.class);
-                history.computeIfAbsent(j.order(),k->new ArrayList<>()).add(j.event());
-            }
-            for(var row:store.list(profile,"stock",1))
-                session.restoreStock(Arrays.asList(JSON.fromJson(row.json(),Session.Trade[].class)));
-            alerts.load();
-            session.onTrade=t->write(List.of(row("transactions",UUID.randomUUID().toString(),t.time(),t),
+        }
+        rows.addAll(data.orders);history.putAll(data.history);
+        session.install(inventory);alerts.install(data);
+        loaded=request;loading=false;
+        session.onTrade=t->{
+            if(!current(request)||!ready())return;
+            write(List.of(row("transactions",UUID.randomUUID().toString(),t.time(),t),
                     row("stock","fifo",t.time(),session.stock()),
                     row("sessions",runId,t.time(),session.snapshot(t.time()))));
-            session.onReset=()->{
-                runId=UUID.randomUUID().toString();
-                put("stock","fifo",System.currentTimeMillis(),List.of());
-            };
-        }catch(RuntimeException e){error="Не удалось загрузить данные профиля";settings.afk.readError=true;}
+        };
+        session.onReset=()->{
+            if(!current(request)||!ready())return;
+            runId=UUID.randomUUID().toString();
+            put("stock","fifo",System.currentTimeMillis(),List.of());
+        };
+        replay();
     }
     OrderStore.Row row(String type,String id,long time,Object object){
         return new OrderStore.Row(profile,type,id,time,JSON.toJson(object));
     }
     void put(String type,String id,long time,Object value){write(List.of(row(type,id,time,value)));}
     void write(List<OrderStore.Row> batch){
-        if(store==null||!error.isEmpty())return;
+        if(!ready()||batch.stream().anyMatch(row->!profile.equals(row.profile())))return;
         try{store.putAll(batch);}
         catch(RuntimeException e){error="Не удалось сохранить историю • проверь SQLite";}
     }
     boolean clearHistory(){
-        if(store==null||!error.isEmpty()||settings.afk.readError)return false;
+        if(!ready()||uncertain()||settings.afk.readError)return false;
         try{
             // Keep only totals required by ongoing portfolios, never their deleted order IDs.
             for(var plan:settings.afk.saved)for(var r:plan.rows)for(var o:rows){
@@ -198,7 +272,11 @@ final class OrderTracker implements AutoCloseable {
             return true;
         }catch(RuntimeException e){reload();error="Ошибка очистки • проверь резервную копию";return false;}
     }
-    @Override public void close(){if(store!=null)store.close();}
+    @Override public void close(){
+        connection++;pending.clear();loading=false;loaded=null;
+        session.onTrade=null;session.onReset=null;
+        if(store!=null)store.close();
+    }
 
     private void log(Order o,long now,String text){
         log(o,now,text,null);
@@ -241,7 +319,71 @@ final class OrderTracker implements AutoCloseable {
         rows.addFirst(o);return o;
     }
 
+    // Only parsed order observations and recognised trade lines are held, in memory
+    // for this connection. Never persist chat or a shared account:unknown FIFO.
+    private final class Pending {
+        final Context source=context();
+        final String alternative=candidate;
+        final long time;
+        final OrderParser.Event event;
+        final String trade;
+        final double tax;
+        final List<OrderParser.Event> menu;
+        String target=uncertain()?null:profile;
+        Pending(long time,OrderParser.Event event,String trade,double tax,List<OrderParser.Event> menu){
+            this.time=time;this.event=event;this.trade=trade;this.tax=tax;this.menu=menu;
+        }
+    }
+    private final Deque<Pending> pending=new ArrayDeque<>();
+    private boolean overflow;
+    int pendingCount(){return pending.size();}
+    String profileWarning(){
+        if(overflow)return "Не все операции сохранены • сверь профиль и ордера";
+        if(profile.endsWith(":unknown"))return "Профиль не определён • Настройки → Управление данными";
+        if(disputed)return "Профиль расходится с Tab • подтверди профиль в Управлении данными";
+        if(loading)return "Загружаю данные профиля…";
+        return "";
+    }
+    private void hold(long now,OrderParser.Event event,String trade,double tax,List<OrderParser.Event> menu){
+        if(account.isEmpty()||store==null)return;
+        if(menu!=null&&!pending.isEmpty()&&current(pending.getLast().source)
+                &&pending.getLast().alternative.equals(candidate)
+                &&menu.equals(pending.getLast().menu))return;
+        if(pending.size()>=256){overflow=true;return;}
+        pending.addLast(new Pending(now,event,trade,tax,menu));
+    }
+    private void replay(){
+        if(!observing())return;
+        Context active=context();
+        for(var it=pending.iterator();it.hasNext()&&observing()&&current(active);){
+            Pending p=it.next();
+            if(p.source.connection()!=connection||p.source.database()!=active.database()){it.remove();continue;}
+            if(!profile.equals(p.target))continue;
+            it.remove();
+            if(p.menu!=null)scan(p.menu,p.time);
+            else apply(p.event,p.trade,p.tax,p.time);
+        }
+    }
+    void receive(String text,long now,double tax){
+        String detected=OrderParser.profile(text);
+        if(!detected.isEmpty()){detect(detected,true);return;}
+        var event=OrderParser.message(text);
+        if(!observing()){
+            String trade=Session.tradeLine(text,event);
+            if(event!=null||trade!=null)hold(now,event,trade,tax,null);
+            return;
+        }
+        apply(event,text,tax,now);
+    }
+    private void apply(OrderParser.Event event,String text,double tax,long now){
+        if(event!=null)process(event,now);
+        if(text!=null&&observing()){
+            session.setBazaarTax(tax);
+            session.accept(text,now);
+        }
+    }
     void conflict(long now){
+        if(!observing())return;
         alerts.send(Alerts.Kind.SYNC,null,"Данные расходятся • проверь Manage Orders",now);
     }
     private void conflict(Order o,long now){
@@ -256,6 +398,10 @@ final class OrderTracker implements AutoCloseable {
     void message(String text,long now){
         var e=OrderParser.message(text);
         if(e==null)return;
+        if(!observing()){hold(now,e,null,0,null);return;}
+        process(e,now);
+    }
+    private void process(OrderParser.Event e,long now){
         if(e.moneyPrecision()==OrderParser.Precision.CONFLICT){
             conflict(now);
             return;
@@ -339,6 +485,7 @@ final class OrderTracker implements AutoCloseable {
     // Only visible matching slots are reconciled. Paging or closing the GUI never cancels an order.
     void scan(List<OrderParser.Event> observations,long now){
         if(observations.isEmpty())return;
+        if(!observing()){hold(now,null,null,0,List.copyOf(observations));return;}
         // First reserve exact matches. A changed duplicate in the first slot
         // must not take the unchanged order that is still visible further down.
         var ordered=new ArrayList<>(observations);
@@ -462,7 +609,7 @@ final class OrderTracker implements AutoCloseable {
         if(candidate!=null)attach(o,candidate,slot);
     }
     boolean link(Order o,AfkBook.Plan plan){
-        if(!o.planId.isEmpty()||!settings.afk.saved.contains(plan))return false;
+        if(!observing()||!rows.contains(o)||!o.planId.isEmpty()||!settings.afk.saved.contains(plan))return false;
         var slot=position(o,plan);
         if(slot==null)return false;
         attach(o,plan,slot);
@@ -523,6 +670,7 @@ final class OrderTracker implements AutoCloseable {
     }
 
     void monitor(long now){
+        if(!observing())return;
         var raw=market.bz.raw;
         if(raw==null||!raw.has("lastUpdated")||now-raw.get("lastUpdated").getAsLong()>180000){
             advice.clear();for(var o:rows)o.outbid=false;lastMarket=0;return;

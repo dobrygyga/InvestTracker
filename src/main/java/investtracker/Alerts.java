@@ -41,11 +41,10 @@ final class Alerts {
     Alerts(OrderTracker tracker){this.tracker=tracker;}
     void reset(){options=new Options();clear();}
     void clear(){notices.clear();visible.clear();last.clear();}
-    void load(){
-        for(var row:tracker.store.list(tracker.profile,"alerts",1))
-            options=JSON.fromJson(row.json(),Options.class);
-        for(var row:tracker.store.list(tracker.profile,"notifications",300))
-            notices.add(JSON.fromJson(row.json(),Notice.class));
+    void install(OrderRecords.Profile profile){
+        clear();
+        options=profile.options;
+        notices.addAll(profile.notices);
     }
     void save(){tracker.put("alerts","config",System.currentTimeMillis(),options);}
     void read(Notice n){

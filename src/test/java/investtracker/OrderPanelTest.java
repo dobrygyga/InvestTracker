@@ -119,7 +119,17 @@ public final class OrderPanelTest {
     public static void main(String[] args)throws Exception{
         statistics();
         OrderPanelTest test=new OrderPanelTest();
-        try{test.test(args);}finally{test.market.close();}
+        Path dir=Files.createTempDirectory("investtracker-order-panel-");
+        try{
+            test.ui.orders.initialize(dir);
+            test.ui.orders.connect("panel");test.ui.orders.detect("Apple",true);
+            test.test(args);
+        }finally{
+            test.ui.orders.close();test.market.close();
+            try(var files=Files.walk(dir)){
+                for(var path:files.sorted(java.util.Comparator.reverseOrder()).toList())Files.delete(path);
+            }
+        }
         System.out.println("OrderPanelTest OK (order navigation, historical medians, HUD)");
     }
 }

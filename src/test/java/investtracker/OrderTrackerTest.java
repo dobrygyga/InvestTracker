@@ -278,6 +278,102 @@ public final class OrderTrackerTest {
         assert t.orders().isEmpty() && !t.manualProfile("apple");
     }
 
+    private static void profileConflict(OrderTracker t,Session session){
+        t.connect("bh09",new Object());
+        t.receive(CLAIM,NOW,.0125);
+        assert t.pendingCount()==1&&session.stock().isEmpty();
+        t.connect("bh09",new Object()); // new channel, even if no disconnect tick was seen
+        assert t.pendingCount()==0&&session.stock().isEmpty();
+        assert t.store.count("bh09:unknown",null)==0;
+        assert t.manualProfile("Apple");
+        t.detect("pear",false);t.detect("pear",false);
+        assert t.profile.equals("bh09:apple")&&t.observing();
+        t.receive("[Bazaar] Bought 2x Iron for 16 coins!",NOW+50,.0125);
+        assert session.unitCost("Iron",2)==8&&session.stock().size()==1;
+        t.receive("You are playing on profile: Pear",NOW+100,.0125);
+        t.receive(BUY,NOW+200,.0125);
+        t.detect("apple",false);t.detect("apple",false);
+        t.receive(CLAIM,NOW+500,.0125);
+        t.receive("Unrelated message",NOW+510,.0125);
+        assert t.profile.equals("bh09:pear")&&!t.observing()&&t.pendingCount()==1;
+        assert t.orders().getFirst().claimed==0&&session.stock().isEmpty();
+        assert t.store.count(t.profile,"transactions")==0;
+        t.detect("pear",false);t.detect("pear",false);
+        assert t.observing()&&t.pendingCount()==0&&t.orders().getFirst().claimed==1000;
+        assert session.unitCost("Coal",1000)==4&&t.store.count(t.profile,"transactions")==1;
+        t.detect("apple",false);
+        t.receive("[Bazaar] Sold 100x Coal for 500 coins!",NOW+1000,.02);
+        assert t.manualProfile("pear")&&t.manualProfile("pear");
+        assert t.store.count(t.profile,"transactions")==2&&session.snapshot(false,NOW+1500).profit()==90;
+        assert t.manualProfile("apple");
+        assert t.orders().isEmpty()&&session.stock().size()==1&&session.unitCost("Iron",2)==8;
+        assert t.store.count(t.profile,"transactions")==1;
+        t.disconnect();
+        t.connect("tab");
+        t.detect("apple",false);t.detect("pear",false);
+        t.receive("[Bazaar] Bought 2x Iron for 16 coins!",NOW+2000,.0125);
+        assert t.uncertain()&&session.stock().isEmpty();
+        t.detect("apple",false);
+        assert t.pendingCount()==0&&session.unitCost("Iron",2)==8;
+        t.tabConflict();t.receive(CLAIM,NOW+2500,.0125);
+        assert t.pendingCount()==1;
+        t.disconnect();t.connect("tab");t.detect("pear",false);
+        assert t.pendingCount()==0&&session.stock().isEmpty();
+        t.disconnect();
+        t.connect("manual");t.detect("apple",false);
+        t.receive(BUY,NOW,.0125);t.detect("pear",false);
+        t.receive(CLAIM,NOW+500,.0125);
+        assert t.manualProfile("apple")&&t.pendingCount()==0;
+        assert t.orders().getFirst().claimed==1000&&session.unitCost("Coal",1000)==4;
+        t.detect("pear",true);
+        assert t.store.count(t.profile,"transactions")==0&&session.stock().isEmpty();
+        t.disconnect();
+    }
+    private static void loadIsolation(OrderTracker t,Settings settings,Session session){
+        t.connect("bh10");t.detect("apple",true);
+        assert settings.afk.save(plan("Apple"));
+        t.receive(BUY,NOW,.0125);t.receive(FULL,NOW+100,.0125);
+        t.receive("[Bazaar] Bought 2x Iron for 16 coins!",NOW+200,.0125);
+        assert t.slots()==1&&!t.alerts.visible.isEmpty();
+        String apple=t.profile;
+        var fifo=t.store.list(apple,"stock").getFirst();
+        for(boolean stock:List.of(false,true)){
+            var broken=stock?new OrderStore.Row(apple,"stock","fifo",NOW,"[{}]"):
+                    new OrderStore.Row(apple,"orders","second",1,"{}");
+            t.store.put(broken);t.reload();
+            assert !t.ready()&&!t.error.isBlank()&&t.orders().isEmpty()&&t.slots()==0;
+            assert session.stock().isEmpty()&&settings.afk.saved.isEmpty()&&settings.afk.current==null;
+            assert t.alerts.visible.isEmpty()&&t.alerts.notices.isEmpty()&&!t.watching();
+            if(stock)t.store.put(fifo);else t.store.delete(apple,"orders","second");
+            if(stock)t.receive(CLAIM,NOW+400,.0125);
+            t.reload();
+            assert t.ready()&&t.orders().size()==1&&session.unitCost("Iron",2)==8;
+            assert settings.afk.saved.size()==1&&!t.alerts.notices.isEmpty();
+        }
+        t.reload();
+        assert t.store.count(apple,"transactions")==2&&session.unitCost("Coal",1000)==4;
+        var oldCallback=session.onTrade;
+        var oldA=t.beginLoad();var dataA=t.store.loadProfile(apple);
+        t.detect("pear",true);
+        t.receive(BUY,NOW+500,.0125);t.receive(FULL,NOW+600,.0125);
+        assert !t.alerts.visible.isEmpty();
+        var oldB=t.beginLoad();var dataB=t.store.loadProfile(t.profile);
+        t.detect("apple",true);
+        var live=t.orders().getFirst();
+        t.publish(oldB,dataB);t.publish(oldA,dataA);t.loadFailed(oldB);
+        oldCallback.accept(new Session.Trade(false,true,"Old",1,1,NOW+700));
+        assert t.profile.equals(apple)&&t.ready()&&t.orders().getFirst()==live&&t.slots()==0;
+        assert t.alerts.visible.isEmpty()&&t.store.count(apple,"transactions")==2;
+        var backup=t.store.backup();
+        var beforeRestore=t.beginLoad();
+        t.receive(BUY,NOW+800,.0125);
+        t.store.restore(backup);
+        t.publish(beforeRestore,dataA);
+        assert !t.ready()&&t.orders().isEmpty();
+        t.reload();
+        assert t.ready()&&t.pendingCount()==0&&t.orders().size()==1;
+        t.disconnect();
+    }
     public static void main(String[] args) throws Exception {
         Path root=Files.createTempDirectory("investtracker-ledger-");
         var market=new Market();
@@ -286,6 +382,8 @@ public final class OrderTrackerTest {
             var session=new Session();
             try(var t=new OrderTracker(settings,session,market)){
                 t.initialize(root);
+                profileConflict(t,session);
+                loadIsolation(t,settings,session);
                 active(t,settings,market);
                 delayedClaim(t,settings,session,true);
                 delayedClaim(t,settings,session,false);

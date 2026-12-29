@@ -26,6 +26,7 @@ public final class AlertPanelTest {
         order.quantity=800;order.price=1200;order.item="Enchanted Coal";order.buy=true;
         order.updated=order.started=NOW-3600000;
         ui.orders.orders().add(order);
+        ui.orders.put("orders",order.id,order.updated,order);
         alerts.send(SYNC,null,"Открой Manage Orders для сверки",NOW-86400000);
         alerts.send(DROP,order,"Enchanted Coal  ·  −17%",NOW-3600000);
         alerts.send(READY,null,"Ночной портфель  ·  4 из 4",NOW-600000);
@@ -81,6 +82,7 @@ public final class AlertPanelTest {
         var t=new AlertPanelTest();
         try{
             t.ui.orders.initialize(dir);
+            t.ui.orders.connect("alerts");t.ui.orders.detect("Apple",true);
             assert t.ui.orders.store!=null;
             t.inbox(args);t.settings(args);
         }finally{

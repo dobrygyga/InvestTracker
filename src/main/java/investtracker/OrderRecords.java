@@ -58,9 +58,24 @@ final class OrderRecords {
         require(!scope.isBlank()&&!scope.equals("_meta")&&!scope.endsWith(":unknown")&&!scope.equals("local:offline"));
         return scope;
     }
+    /** Collected only when opening a single profile. Validation of backups stays streaming. */
+    static final class Profile {
+        List<AfkBook.Plan> plans; // null means no record, distinct from an explicitly empty list
+        final List<OrderTracker.Order> orders=new ArrayList<>();
+        final Map<String,List<OrderTracker.Event>> history=new HashMap<>();
+        final List<Session.Trade> stock=new ArrayList<>();
+        final List<Alerts.Notice> notices=new ArrayList<>();
+        Alerts.Options options=new Alerts.Options();
+    }
+    static Profile profile(ResultSet rs)throws SQLException{
+        var result=new Profile();
+        validate(rs,result);
+        return result;
+    }
     // Query is ordered by profile, then portfolios, orders, remaining records.
     // Retain only this profile's keys and plan products, never its entire journal.
-    static String validate(ResultSet rs)throws SQLException{
+    static String validate(ResultSet rs)throws SQLException{return validate(rs,null);}
+    private static String validate(ResultSet rs,Profile result)throws SQLException{
         String profile=null,owner=null;
         Set<String> orders=new HashSet<>();
         Map<String,Set<String>> plans=new HashMap<>();
@@ -76,7 +91,9 @@ final class OrderRecords {
                 }
                 if(type.equals("portfolios")){
                     require(id.equals("plans"));
-                    for(var p:plans(json)){
+                    var decoded=plans(json);
+                    if(result!=null)result.plans=decoded;
+                    for(var p:decoded){
                         var products=new HashSet<String>();
                         for(var pos:p.rows)products.add(pos.flip().id());
                         plans.put(p.id,products);
@@ -91,6 +108,7 @@ final class OrderRecords {
                     for(var lot:data.getAsJsonArray()){
                         var t=trade(lot.getAsJsonObject(),true,0);
                         inventory.merge(new Product(t.auction(),t.item().strip()),t.quantity(),Math::addExact);
+                        if(result!=null)result.stock.add(t);
                     }
                     continue;
                 }
@@ -112,15 +130,18 @@ final class OrderRecords {
                         });
                         if(!o.planId.isEmpty()&&plans.containsKey(o.planId))
                             require(plans.get(o.planId).contains(o.product));
+                        if(result!=null)result.orders.add(o);
                     }
                     case "events" -> {
                         var j=read(obj,OrderTracker.Journal.class);
                         require(orders.contains(j.order())&&j.event().time()==time&&!j.event().text().isBlank());
+                        if(result!=null)result.history.computeIfAbsent(j.order(),k->new ArrayList<>()).add(j.event());
                     }
                     case "notifications" -> {
                         var n=read(obj,Alerts.Notice.class);
                         require(id.equals(n.id)&&n.time==time&&n.kind!=null&&!n.text.isBlank()
                                 &&(n.order.isEmpty()||orders.contains(n.order)));
+                        if(result!=null)result.notices.add(n);
                     }
                     case "transactions" -> trade(obj,false,time);
                     case "sessions" -> {
@@ -135,6 +156,7 @@ final class OrderRecords {
                                 &&a.loss>=1&&a.loss<=100&&a.repeat>=1&&a.repeat<=60&&a.volume>=0&&a.volume<=100
                                 &&a.seconds>=2&&a.seconds<=20&&a.windows>=0&&a.windows<=2&&a.count>=1&&a.count<=3
                                 &&a.off.stream().allMatch(Objects::nonNull)&&a.sound.stream().allMatch(Objects::nonNull));
+                        if(result!=null)result.options=a;
                     }
                     default -> throw new IllegalArgumentException();
                 }

@@ -33,6 +33,12 @@ final class Hud {
             p.box(0,0,WIDTH,orders?height(false):HEIGHT,14,0xa4000000);
             p.logo(20,29,8);p.bold("InvestTracker",65,29,24,FG);p.end(ah?"AH":"BAZAAR",380,29,18,ACC);
             p.line(20,55,380,55,0x494952,1);
+            if(tracker!=null&&(!tracker.error.isEmpty()||!tracker.profileWarning().isEmpty())){
+                p.bold(!tracker.error.isEmpty()?"Данные недоступны":"Требуется сверка",20,106,22,AMBER);
+                p.fit(!tracker.error.isEmpty()?tracker.error:tracker.profileWarning(),20,156,18,FG,360);
+                p.text("F8 → Управление данными",20,208,19,GRAY);
+                return;
+            }
             String[] titles={"Сессия","Прибыль ≈","Монет/час","Открытые позиции"};
             String[] values={timer(s.seconds()),delta(s.profit()),s.seconds()<60?"—":money(s.profit()*3600/s.seconds()),""+count};
             for(int i=0;i<(orders?3:4);i++){

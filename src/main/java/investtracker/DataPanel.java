@@ -21,13 +21,14 @@ final class DataPanel {
     private int type,days;
     private long refreshAt,bytes,orders,sessions,trades;
     private String loadedProfile,confirmation;
+    private OrderTracker.Context confirmContext,taskContext;
     private Path lastBackup;
     private boolean available,copying;
     private CompletableFuture<Path> task;
 
     DataPanel(Dashboard ui){this.ui=ui;}
 
-    void dismiss(){page=Page.HOME;confirmation=null;refreshAt=0;}
+    void dismiss(){page=Page.HOME;confirmation=null;confirmContext=null;refreshAt=0;}
     boolean escape(){
         if(page==Page.HOME)return false;
         ui.field=ui.query="";
@@ -45,6 +46,7 @@ final class DataPanel {
     private void refresh(long now){
         var db=ui.orders.store;
         String key=ui.orders.profile;
+        if(ui.orders.uncertain()){available=false;refreshAt=0;return;}
         if(now<refreshAt && Objects.equals(loadedProfile,key))return;
         loadedProfile=key;refreshAt=now+5000;available=false;
         if(db==null)return;
@@ -59,13 +61,14 @@ final class DataPanel {
         String key=ui.orders.profile,collection=TYPES[type];
         long since=days==0?0:Math.max(0,now-days*86_400_000L);
         copying=backup;
+        taskContext=ui.orders.context();
         task=CompletableFuture.supplyAsync(()->backup?db.backup():db.export(key,collection,since,csv));
     }
     private void confirm(Page requested){
-        confirmation=ui.orders.profile;page=requested;
+        confirmContext=ui.orders.context();confirmation=confirmContext.profile();page=requested;
     }
     private void apply(){
-        if(!Objects.equals(confirmation,ui.orders.profile)){
+        if(!ui.orders.current(confirmContext)){
             ui.message("Профиль изменился. Действие отменено");dismiss();return;
         }
         var tracker=ui.orders;
@@ -149,6 +152,7 @@ final class DataPanel {
 
     void draw(Paint paint,long now){
         this.p=paint;
+        if(task!=null&&!ui.orders.current(taskContext)){task=null;refreshAt=0;}
         if(task!=null){
             if(!task.isDone()){
                 p.mid(copying?"Создаю резервную копию…":"Сохраняю файл…",862,466,25,ACC);
@@ -170,6 +174,11 @@ final class DataPanel {
         ui.button("Указать профиль",1194,297,238,42,false,()->{
             ui.field="search";ui.query="";page=Page.PROFILE;
         });
+        if(ui.orders.uncertain()){
+            p.fit(ui.orders.profileWarning(),302,459,23,AMBER,1110);
+            p.mid("Проверь имя в игре и нажми «Указать профиль»",857,510,19,GRAY);
+            return;
+        }
         if(!available){
             p.fit(ui.orders.error.isEmpty()?"База SQLite недоступна":ui.orders.error,302,459,23,AMBER,1110);
             p.mid("Проверь доступ к config/investtracker и перезапусти игру",857,510,19,GRAY);

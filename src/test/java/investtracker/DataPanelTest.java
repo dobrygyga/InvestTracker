@@ -63,6 +63,9 @@ public final class DataPanelTest {
         tracker.manualProfile("lemon");click(622,542); // Reject stale confirmation
         assert db.count(other,"transactions")==1 && db.count(profile,"transactions")==2;
         tracker.manualProfile("apple");
+        click(466,685);
+        tracker.manualProfile("lemon");tracker.manualProfile("apple");click(622,542);
+        assert db.count(profile,"transactions")==2; // ABA does not revive a confirmation.
         click(466,685);click(622,542);
         assert db.count(profile,"sessions")==0 && db.count(profile,"transactions")==0;
         assert db.count(other,"transactions")==1;

@@ -11,7 +11,7 @@ import net.minecraft.network.chat.Component;
 final class OrderScanner {
     private OrderScanner(){}
 
-    static String profile(Minecraft mc){
+    static String profile(Minecraft mc,Runnable conflict){
         var connection=mc.getConnection();
         if(connection==null || mc.player==null)return "";
         String found="";
@@ -20,7 +20,7 @@ final class OrderScanner {
             if(name==null)continue;
             String profile=OrderParser.profile(name.getString());
             if(profile.isEmpty())continue;
-            if(!found.isEmpty()&&!found.equals(profile))return "";
+            if(!found.isEmpty()&&!found.equals(profile)){conflict.run();return "";}
             found=profile;
         }
         return found;

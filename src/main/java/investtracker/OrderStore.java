@@ -23,6 +23,8 @@ final class OrderStore implements AutoCloseable {
     private static final int APP_ID=0x49565452; // IVTR
     private static final int VERSION=1;
     private final Connection db;
+    private volatile long generation;
+    long generation(){return generation;}
     private final Path file,backups,exports;
 
     OrderStore(Path directory){
@@ -120,6 +122,23 @@ final class OrderStore implements AutoCloseable {
         }catch(SQLException e){throw failure(e);}
     }
     List<Row> list(String profile,String type){return list(profile,type,Integer.MAX_VALUE);}
+    // A single SELECT gives all panels the same SQLite snapshot. The limits apply only
+    // to the display history, never to orders, portfolios or the stock ledger.
+    synchronized OrderRecords.Profile loadProfile(String profile){
+        try(PreparedStatement p=db.prepareStatement("""
+                SELECT profile,type,id,time,json FROM records
+                WHERE profile=?1 AND (type IN ('portfolios','orders','stock','alerts')
+                  OR rowid IN (SELECT rowid FROM records WHERE profile=?1 AND type='events'
+                               ORDER BY time DESC,rowid DESC LIMIT 5000)
+                  OR rowid IN (SELECT rowid FROM records WHERE profile=?1 AND type='notifications'
+                               ORDER BY time DESC,rowid DESC LIMIT 300))
+                ORDER BY CASE type WHEN 'portfolios' THEN 0 WHEN 'orders' THEN 1 ELSE 2 END,
+                         time DESC,rowid DESC
+                """)){
+            p.setString(1,profile);
+            try(ResultSet rs=p.executeQuery()){return OrderRecords.profile(rs);}
+        }catch(SQLException e){throw failure(e);}
+    }
     synchronized long count(String profile,String type){
         try(PreparedStatement p=db.prepareStatement("SELECT count(*) FROM records WHERE profile=?"+(type==null?"":" AND type=?"))){
             p.setString(1,profile);
@@ -239,6 +258,7 @@ final class OrderStore implements AutoCloseable {
                         guard.executeUpdate();
                     }
                 });
+                generation++;
             }finally{s.execute("DETACH DATABASE recovery");}
         }catch(SQLException e){throw failure(e);}
         finally{discard(safety);}

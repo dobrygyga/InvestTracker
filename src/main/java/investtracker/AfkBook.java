@@ -136,22 +136,27 @@ final class AfkBook {
 
     // Legacy JSON is kept intact. Only the first identified SkyBlock profile inherits it.
     void bind(OrderStore database,String scope,boolean identified){
+        try{
+            var rows=database==null?List.<OrderStore.Row>of():database.list(scope,"portfolios",1);
+            install(database,scope,identified,rows.isEmpty()?null:OrderRecords.plans(rows.getFirst().json()));
+        }catch(RuntimeException e){install(null,scope,false,null);}
+    }
+    void install(OrderStore database,String scope,boolean identified,List<Plan> plans){
         saved.clear();select(null);view=0;readError=database==null;importPending=false;purse=-1;
         store=database;profile=scope;
         if(database==null)return;
         try{
-            var rows=store.list(scope,"portfolios",1);
-            if(!rows.isEmpty())saved.addAll(OrderRecords.plans(rows.getFirst().json()));
+            if(plans!=null)saved.addAll(plans);
             if(identified && file!=null && Files.isRegularFile(file)){
                 var markers=store.list("_meta","migration");
-                if(markers.isEmpty()&&rows.isEmpty())importLegacy();
+                if(markers.isEmpty()&&plans==null)importLegacy();
                 else if(!markers.isEmpty()){
                     String owner=OrderRecords.owner(markers.getFirst().json());
-                    importPending=owner==null || (rows.isEmpty()&&scope.equals(owner));
+                    importPending=owner==null || (plans==null&&scope.equals(owner));
                 }
             }
             if(!saved.isEmpty())select(saved.getFirst());
-        }catch(RuntimeException e){readError=true;}
+        }catch(RuntimeException e){saved.clear();select(null);readError=true;}
     }
 
     boolean sync(){return write(new ArrayList<>(saved));}

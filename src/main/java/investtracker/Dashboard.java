@@ -214,7 +214,8 @@ final class Dashboard {
         if(s.derpy==0 && !market.mayorKnown && !auction) msg="* Мэр не подтверждён. Проверь налог в настройках";
         if(field.equals("budget")||field.equals("quantity")||field.startsWith("afk."))msg="Новое значение • Enter — принять, Esc — отменить";
         if(tab==AFK&&s.afk.readError)msg="Файл портфелей повреждён. Сохранение отключено";
-        if(orders.profile.endsWith(":unknown"))msg="Профиль не определён • Настройки → Управление данными";
+        if(orders.pendingCount()>0)msg="Сверка профиля • отложено операций: "+orders.pendingCount()+" • Управление данными";
+        if(!orders.profileWarning().isEmpty())msg=orders.profileWarning();
         if(now<notifyUntil&&!notice.isEmpty())msg=notice;
         if(!orders.error.isEmpty())msg=orders.error;
         if(s.ioError)msg="Не удалось сохранить настройки";
