@@ -18,6 +18,8 @@ public final class IntegrationTest {
                         new VersionOverrides(),new DependencyOverrides(work),false);
                 check(mod.getId().equals("investtracker"),"metadata");
                 var versions=Map.of("minecraft","26.3","java","25","fabric-api","0.170.0+26.3","fabricloader","0.20.1");
+                check(mod.getVersion().getFriendlyString().equals(Market.VERSION + "+mc" + versions.get("minecraft")),
+                        "Fabric version must match the API client and Minecraft versions");
                 for(var dep:mod.getDependencies())
                     check(dep.matches(Version.parse(versions.get(dep.getModId()))),dep.getModId());
                 var type=Class.forName(mod.getEntrypoints("client").getFirst().getValue(),false,IntegrationTest.class.getClassLoader());

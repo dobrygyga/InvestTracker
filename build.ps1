@@ -15,7 +15,12 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $Cache = [IO.Path]::GetFullPath($Cache)
-$outputName = 'InvestTracker-0.3.0-beta.2+mc26.3.jar'
+$resources = Join-Path $PSScriptRoot 'src/main/resources'
+$modVersion = (Get-Content -LiteralPath "$resources/fabric.mod.json" -Raw -Encoding UTF8 | ConvertFrom-Json).version
+if ($modVersion -isnot [string] -or $modVersion -cnotmatch '\A[0-9][0-9A-Za-z.+-]*\z') {
+    throw 'Invalid InvestTracker version in fabric.mod.json.'
+}
+$outputName = "InvestTracker-$modVersion.jar"
 
 function Get-InvestTrackerJdk {
     $pathJavac = Get-Command javac.exe -CommandType Application -ErrorAction SilentlyContinue |
@@ -119,7 +124,6 @@ try {
     if ($LASTEXITCODE) { throw 'SQLite packaging failed.' }
     $deps += $driver
     $cp = $deps -join [IO.Path]::PathSeparator
-    $resources = Join-Path $PSScriptRoot 'src/main/resources'
     $classes = Join-Path $work 'main'
     $sources = @(Get-ChildItem -LiteralPath "$PSScriptRoot/src/main/java" -Filter '*.java' -File -Recurse |
         Sort-Object FullName | Select-Object -ExpandProperty FullName)
@@ -145,9 +149,6 @@ try {
         }
     }
 
-    if (!(Test-Path -LiteralPath "$resources/fabric.mod.json" -PathType Leaf)) {
-        throw 'Missing fabric.mod.json.'
-    }
     # Fixed timestamps and no generated manifest. Only the JDBC dependency is bundled.
     $jar = Join-Path $work $outputName
     & "$bin/jar.exe" --create --no-manifest --date=2026-01-01T00:00:00Z --file $jar -C $classes . -C $resources . -C $PSScriptRoot LICENSE -C $nested .

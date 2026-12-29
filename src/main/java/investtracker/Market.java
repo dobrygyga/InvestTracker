@@ -11,6 +11,7 @@ import java.util.concurrent.*;
 
 /** No credentials or player data. Shared public snapshots for the panel and order monitor. */
 final class Market {
+    static final String VERSION="0.3.0-beta.3";
     record Options(int quantity,long budget,double tax,double ahFee){}
     record Page(long updated, int size, int pages, List<Bazaar.Flip> flips,
                 List<Auctions.Deal> deals, Options options) {
@@ -38,7 +39,7 @@ final class Market {
         if(http==null) http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(9))
                 .version(HttpClient.Version.HTTP_1_1).build();
         var request=HttpRequest.newBuilder(URI.create("https://api.hypixel.net/v2/"+path))
-            .timeout(Duration.ofSeconds(18)).header("User-Agent","InvestTracker/0.3.0-beta.2 (Fabric)").GET().build();
+            .timeout(Duration.ofSeconds(18)).header("User-Agent","InvestTracker/"+VERSION+" (Fabric)").GET().build();
         var res=http.send(request,HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         if(res.statusCode()!=200)throw new IOException("HTTP "+res.statusCode());
         JsonObject o=JsonParser.parseString(res.body()).getAsJsonObject();
