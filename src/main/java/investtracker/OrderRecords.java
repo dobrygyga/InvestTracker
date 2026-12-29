@@ -1,0 +1,182 @@
+package investtracker;
+
+import com.google.gson.*;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.*;
+import static investtracker.OrderTracker.JSON;
+
+/** Domain checks shared by v1 startup, backup restore and legacy portfolio import. */
+final class OrderRecords {
+    private OrderRecords(){}
+    private static void require(boolean ok){
+        if(!ok)throw new IllegalArgumentException("Invalid v1 record");
+    }
+    private static void fields(JsonObject data,String... names){
+        for(String name:names)require(data.has(name)&&!data.get(name).isJsonNull());
+    }
+    // Gson alone coerces "12" to 12, accepts string booleans and can truncate integers.
+    // Compare supplied values with the decoded representation, allowing omitted v1 fields.
+    private static void types(JsonElement raw,JsonElement decoded){
+        if(raw.isJsonObject()){
+            var target=decoded.getAsJsonObject();
+            for(var entry:raw.getAsJsonObject().entrySet()){
+                var value=target.get(entry.getKey());
+                if(value!=null)types(entry.getValue(),value);
+                else require(entry.getValue().isJsonNull());
+            }
+        }else if(raw.isJsonArray()){
+            var a=raw.getAsJsonArray();var b=decoded.getAsJsonArray();
+            require(a.size()==b.size());
+            for(int i=0;i<a.size();i++)types(a.get(i),b.get(i));
+        }else if(raw.isJsonPrimitive()&&raw.getAsJsonPrimitive().isNumber()){
+            require(decoded.isJsonPrimitive()&&decoded.getAsJsonPrimitive().isNumber()
+                    &&raw.getAsBigDecimal().compareTo(decoded.getAsBigDecimal())==0);
+        }else require(raw.equals(decoded));
+    }
+    private static <T> T read(JsonElement data,Class<T> type){
+        T value=Objects.requireNonNull(JSON.fromJson(data,type));
+        types(data,JSON.toJsonTree(value));
+        return value;
+    }
+    static List<AfkBook.Plan> plans(String json){
+        var data=JsonParser.parseString(json).getAsJsonArray();
+        var plans=read(data,AfkBook.Plan[].class);
+        Set<String> ids=new HashSet<>();
+        for(var p:plans){
+            require(p.valid()&&ids.add(p.id));
+            Set<String> products=new HashSet<>();
+            for(var r:p.rows)require(products.add(r.flip().id()));
+        }
+        return Arrays.asList(plans);
+    }
+    static String owner(String json){
+        var value=JsonParser.parseString(json);
+        if(value.isJsonNull())return null;
+        require(value.isJsonPrimitive()&&value.getAsJsonPrimitive().isString());
+        String scope=value.getAsString();
+        require(!scope.isBlank()&&!scope.equals("_meta")&&!scope.endsWith(":unknown")&&!scope.equals("local:offline"));
+        return scope;
+    }
+    // Query is ordered by profile, then portfolios, orders, remaining records.
+    // Retain only this profile's keys and plan products, never its entire journal.
+    static String validate(ResultSet rs)throws SQLException{
+        String profile=null,owner=null;
+        Set<String> orders=new HashSet<>();
+        Map<String,Set<String>> plans=new HashMap<>();
+        while(rs.next()){
+            String key=rs.getString(1),type=rs.getString(2),id=rs.getString(3),json=rs.getString(5);
+            long time=rs.getLong(4);
+            if(!key.equals(profile)){profile=key;orders.clear();plans.clear();}
+            try{
+                require(!key.isBlank()&&!id.isBlank()&&time>=0);
+                if(key.equals("_meta")){
+                    require(type.equals("migration")&&id.equals("v02"));
+                    owner=owner(json);continue;
+                }
+                if(type.equals("portfolios")){
+                    require(id.equals("plans"));
+                    for(var p:plans(json)){
+                        var products=new HashSet<String>();
+                        for(var pos:p.rows)products.add(pos.flip().id());
+                        plans.put(p.id,products);
+                    }
+                    continue;
+                }
+                var data=JsonParser.parseString(json);
+                if(type.equals("stock")){
+                    require(id.equals("fifo"));
+                    record Product(boolean auction,String item){}
+                    Map<Product,Integer> inventory=new HashMap<>();
+                    for(var lot:data.getAsJsonArray()){
+                        var t=trade(lot.getAsJsonObject(),true,0);
+                        inventory.merge(new Product(t.auction(),t.item().strip()),t.quantity(),Math::addExact);
+                    }
+                    continue;
+                }
+                var obj=data.getAsJsonObject();
+                switch(type){
+                    case "orders" -> {
+                        fields(obj,"id","item","state","buy","quantity","filled");
+                        var o=read(obj,OrderTracker.Order.class);
+                        require(id.equals(o.id)&&orders.add(id)&&!o.item.isBlank()&&o.updated==time
+                                &&o.started>=0&&o.completed>=0&&o.quantity>0&&o.quantity<=Bazaar.MAX_QUANTITY
+                                &&o.filled>=-1&&o.filled<=o.quantity&&o.claimed>=-1&&o.claimedMinimum>=0
+                                &&o.knownClaims()<=Math.max(0,o.filled)
+                                &&(o.price==-1||o.price>0)&&(o.cost==-1||o.cost>=0)&&o.peak>=0);
+                        require(switch(o.state){
+                            case "ACTIVE","UNKNOWN","CANCELLED" -> true;
+                            case "FILLED" -> o.filled==o.quantity;
+                            case "CLAIMED","FLIPPED" -> o.filled==o.quantity&&o.claimed==o.quantity;
+                            default -> false;
+                        });
+                        if(!o.planId.isEmpty()&&plans.containsKey(o.planId))
+                            require(plans.get(o.planId).contains(o.product));
+                    }
+                    case "events" -> {
+                        var j=read(obj,OrderTracker.Journal.class);
+                        require(orders.contains(j.order())&&j.event().time()==time&&!j.event().text().isBlank());
+                    }
+                    case "notifications" -> {
+                        var n=read(obj,Alerts.Notice.class);
+                        require(id.equals(n.id)&&n.time==time&&n.kind!=null&&!n.text.isBlank()
+                                &&(n.order.isEmpty()||orders.contains(n.order)));
+                    }
+                    case "transactions" -> trade(obj,false,time);
+                    case "sessions" -> {
+                        fields(obj,"seconds","profit","invested","completed","item","stage","done","total");
+                        var s=read(obj,Session.Snapshot.class);
+                        require(s.seconds()>=0&&s.invested()>=0&&s.completed()>=0&&s.done()>=0&&s.done()<=s.total());
+                    }
+                    case "alerts" -> {
+                        require(id.equals("config"));
+                        var a=read(obj,Alerts.Options.class);
+                        require(a.priceTenths>=1&&a.priceTenths<=50&&a.delay>=1&&a.delay<=60
+                                &&a.loss>=1&&a.loss<=100&&a.repeat>=1&&a.repeat<=60&&a.volume>=0&&a.volume<=100
+                                &&a.seconds>=2&&a.seconds<=20&&a.windows>=0&&a.windows<=2&&a.count>=1&&a.count<=3
+                                &&a.off.stream().allMatch(Objects::nonNull)&&a.sound.stream().allMatch(Objects::nonNull));
+                    }
+                    default -> throw new IllegalArgumentException();
+                }
+            }catch(RuntimeException bad){
+                var failure=new OrderStore.InvalidData("Ошибка записи «"+type+"» · профиль "+key+" · "+id);
+                failure.initCause(bad);throw failure;
+            }
+        }
+        return owner;
+    }
+    private static Session.Trade trade(JsonObject data,boolean stock,long time){
+        fields(data,"auction","purchase","item","quantity","amount","time");
+        var t=read(data,Session.Trade.class);
+        require(Session.validTrade(t.item(),t.quantity(),t.amount(),t.time())&&t.time()==time&&(!stock||t.purchase()));
+        return t;
+    }
+    // Annotate the export without rewriting historical evidence in SQLite.
+    static String export(String type,String json){
+        if(!Set.of("portfolios","transactions","stock","events").contains(type))return json;
+        var data=JsonParser.parseString(json);
+        switch(type){
+            case "portfolios" -> {
+                for(var plan:data.getAsJsonArray()){
+                    var p=plan.getAsJsonObject();
+                    unknown(p,"taxSource");
+                    for(var row:p.getAsJsonArray("rows")){
+                        var r=row.getAsJsonObject();
+                        unknown(r,"archivedCostPrecision");
+                        if(!r.has("archivedClaimed"))r.add("archivedClaimed",JsonNull.INSTANCE);
+                    }
+                }
+            }
+            case "transactions" -> {
+                unknown(data.getAsJsonObject(),"moneyPrecision");
+                unknown(data.getAsJsonObject(),"taxSource");
+            }
+            case "stock" -> {for(var lot:data.getAsJsonArray())unknown(lot.getAsJsonObject(),"moneyPrecision");}
+            case "events" -> unknown(data.getAsJsonObject().getAsJsonObject("event"),"moneyPrecision");
+        }
+        return data.toString();
+    }
+    private static void unknown(JsonObject obj,String key){
+        if(!obj.has(key))obj.addProperty(key,"UNKNOWN");
+    }
+}

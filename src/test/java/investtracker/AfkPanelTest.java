@@ -29,7 +29,7 @@ public final class AfkPanelTest {
     }
 
     private AfkPanelTest(Path dir,String[] args)throws Exception{
-        s=new Settings(dir.resolve("test.properties"));book=s.afk;
+        s=new Settings(dir.resolve("test.properties"),true);book=s.afk;
         ui=new Dashboard(s,new Session(),market,()->{});
         out=args.length==0?null:Files.createDirectories(Path.of(args[0]));
         JsonObject raw;

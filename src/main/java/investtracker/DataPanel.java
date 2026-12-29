@@ -10,7 +10,7 @@ import static investtracker.Paint.*;
 
 /** Local SQLite controls. A confirmation always refers to the original profile or backup. */
 final class DataPanel {
-    private enum Page { HOME, PROFILE, RESTORE, CLEAR, TYPES, PERIOD }
+    private enum Page { HOME, PROFILE, RESTORE, CLEAR, IMPORT, TYPES, PERIOD }
     private static final DateTimeFormatter STAMP=DateTimeFormatter.ofPattern("dd.MM.yyyy  HH:mm:ss");
     private static final String[] TYPES={null,"orders","events","transactions","sessions","notifications","portfolios","stock","alerts"};
     private static final String[] LABELS={"Все записи","Ордера","События","Сделки","Сессии","Уведомления","Портфели","Остатки","Оповещения"};
@@ -70,13 +70,17 @@ final class DataPanel {
         }
         var tracker=ui.orders;
         try{
-            if(page==Page.CLEAR){
+            if(page==Page.IMPORT){
+                ui.message(ui.s.afk.confirmImport(confirmation)?"Портфели перенесены":"Не удалось перенести портфели");
+            }else if(page==Page.CLEAR){
                 ui.message(tracker.clearHistory()?"История профиля очищена":"Не удалось очистить историю");
             }else if(page==Page.RESTORE){
                 tracker.store.restore(lastBackup);
                 tracker.reload();
                 ui.message(tracker.error.isEmpty()?"База восстановлена. Прежнее состояние сохранено в backups":tracker.error);
             }
+        }catch(OrderStore.InvalidData bad){
+            ui.message(bad.getMessage());
         }catch(RuntimeException failed){
             ui.message(page==Page.RESTORE?"Ошибка восстановления. Проверь файл копии и базу":"Ошибка очистки истории");
         }finally{dismiss();}
@@ -101,6 +105,15 @@ final class DataPanel {
         });
     }
     private void warning(){
+        if(page==Page.IMPORT){
+            p.bold("Перенести старые портфели?",302,267,31,FG);
+            p.fit("Профиль   "+profileName(confirmation),302,340,23,ACC,1110);
+            p.text("Планы из investtracker-portfolios.json будут добавлены в выбранный профиль.",302,391,20,FG);
+            p.text("Исходный файл останется без изменений. Повторный перенос будет отключён.",302,432,20,GRAY);
+            ui.button("Отмена",303,520,220,48,false,this::escape);
+            ui.button("Перенести",561,520,343,48,true,this::apply);
+            return;
+        }
         boolean restore=page==Page.RESTORE;
         p.bold(restore?"Восстановить всю базу?":"Очистить историю профиля?",302,267,31,FG);
         if(restore){
@@ -147,7 +160,7 @@ final class DataPanel {
             }catch(RuntimeException error){ui.message("Файл не сохранён. Проверь место и права доступа");}
             task=null;refreshAt=0;
         }
-        if(page==Page.RESTORE||page==Page.CLEAR){warning();return;}
+        if(page==Page.RESTORE||page==Page.CLEAR||page==Page.IMPORT){warning();return;}
         if(page==Page.PROFILE){profile();return;}
         if(page==Page.TYPES||page==Page.PERIOD){picker();return;}
         refresh(now);
@@ -158,10 +171,11 @@ final class DataPanel {
             ui.field="search";ui.query="";page=Page.PROFILE;
         });
         if(!available){
-            p.mid("База SQLite недоступна",857,459,25,AMBER);
+            p.fit(ui.orders.error.isEmpty()?"База SQLite недоступна":ui.orders.error,302,459,23,AMBER,1110);
             p.mid("Проверь доступ к config/investtracker и перезапусти игру",857,510,19,GRAY);
             return;
         }
+        if(ui.s.afk.importPending)ui.button("Перенести старые планы",925,297,255,42,false,()->confirm(Page.IMPORT));
         p.box(293,359,1148,86,12,BLOCK);
         String[] titles={"Размер всей базы","Ордера","Сделки","Сессии"};
         String[] values={format("%.2f МБ",bytes/1048576d),number(orders),number(trades),number(sessions)};

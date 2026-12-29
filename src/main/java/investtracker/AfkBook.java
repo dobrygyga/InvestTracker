@@ -19,7 +19,7 @@ final class AfkBook {
     Plan current;
     Config config=new Config();
     long purse=-1;
-    boolean readError;
+    boolean readError,importPending;
     int view;
 
     enum Status {
@@ -54,6 +54,21 @@ final class AfkBook {
         boolean locked;
         int filled=-1; // Unchecked differs from an explicitly empty order.
         int booked=-1,archivedBought,archivedSold;
+        // A missing v1 claim count is unknown. New evidence still raises the lower bound.
+        Integer archivedClaimed;
+        int archivedClaimedMinimum;
+        int confirmedClaims(){return archivedClaimed==null?archivedClaimedMinimum:archivedClaimed;}
+        void archivePurchase(OrderTracker.Order order){
+            int received=order.state.equals("FLIPPED")?0:order.knownClaims();
+            if(archivedBought==0)archivedClaimed=0;
+            if(archivedClaimed!=null && order.claimed>=0)archivedClaimed+=received;
+            else{
+                archivedClaimedMinimum=confirmedClaims()+received;
+                archivedClaimed=null;
+            }
+            archivedBought+=order.filled;
+            archivedCost+=order.filled*order.price;
+        }
         double archivedCost;
         double paid;
         Position(Pick pick){
@@ -66,6 +81,12 @@ final class AfkBook {
             var f=flip();
             return f!=null && f.id()!=null && f.name()!=null && f.quantity()>0 && f.quantity()<=71680
                     && f.buy()>0 && f.sell()>0 && Double.isFinite(cost()) && Double.isFinite(f.profit())
+                    && !f.id().isBlank()&&!f.name().isBlank()&&f.liquidity()!=null
+                    && f.risk()>=0&&f.risk()<=100&&f.buysWeek()>=0&&f.sellsWeek()>=0
+                    && f.minMinutes()>=0&&f.maxMinutes()>=f.minMinutes()&&pick.score()>=0&&pick.score()<=100
+                    && booked>=-1&&booked<=f.quantity()&&archivedBought>=0&&archivedBought<=f.quantity()
+                    && archivedSold>=0&&archivedSold<=f.quantity()&&archivedCost>=0&&Double.isFinite(archivedCost)
+                    && archivedClaimedMinimum>=0&&archivedClaimedMinimum<=confirmedClaims()&&confirmedClaims()<=archivedBought
                     && filled>=-1 && filled<=f.quantity() && paid>0 && paid<=500_000_000;
         }
     }
@@ -99,14 +120,13 @@ final class AfkBook {
         }
     }
 
-    AfkBook(Path file){
+    AfkBook(Path file){this(file,true);}
+    AfkBook(Path file,boolean standalone){
         this.file=file;
+        if(!standalone){readError=true;return;}
         if(file==null || !Files.exists(file))return;
-        try(var reader=Files.newBufferedReader(file)){
-            Plan[] plans=JSON.fromJson(reader,Plan[].class);
-            Set<String> ids=new HashSet<>();
-            for(Plan p:plans)if(!p.valid()||!ids.add(p.id))throw new IllegalArgumentException();
-            saved.addAll(Arrays.asList(plans));
+        try{
+            saved.addAll(OrderRecords.plans(Files.readString(file)));
             if(!saved.isEmpty())select(saved.getFirst());
         }catch(IOException | RuntimeException bad){
             // Preserve unreadable data instead of replacing it on the next save.
@@ -116,29 +136,52 @@ final class AfkBook {
 
     // Legacy JSON is kept intact. Only the first identified SkyBlock profile inherits it.
     void bind(OrderStore database,String scope,boolean identified){
-        saved.clear();select(null);view=0;readError=false;purse=-1;
+        saved.clear();select(null);view=0;readError=database==null;importPending=false;purse=-1;
         store=database;profile=scope;
         if(database==null)return;
         try{
             var rows=store.list(scope,"portfolios",1);
-            if(!rows.isEmpty()){
-                var plans=JSON.fromJson(rows.getFirst().json(),Plan[].class);
-                Set<String> ids=new HashSet<>();
-                for(var plan:plans)if(!plan.valid()||!ids.add(plan.id))throw new IllegalArgumentException();
-                saved.addAll(Arrays.asList(plans));
-            }else if(identified && file!=null && Files.isRegularFile(file) && store.list("_meta","migration").isEmpty()){
-                var legacy=new AfkBook(file);
-                if(legacy.readError)throw new IllegalArgumentException();
-                long now=System.currentTimeMillis();
-                store.putAll(List.of(new OrderStore.Row(scope,"portfolios","plans",now,JSON.toJson(legacy.saved)),
-                        new OrderStore.Row("_meta","migration","v02",now,JSON.toJson(scope))));
-                saved.addAll(legacy.saved);
+            if(!rows.isEmpty())saved.addAll(OrderRecords.plans(rows.getFirst().json()));
+            if(identified && file!=null && Files.isRegularFile(file)){
+                var markers=store.list("_meta","migration");
+                if(markers.isEmpty()&&rows.isEmpty())importLegacy();
+                else if(!markers.isEmpty()){
+                    String owner=OrderRecords.owner(markers.getFirst().json());
+                    importPending=owner==null || (rows.isEmpty()&&scope.equals(owner));
+                }
             }
             if(!saved.isEmpty())select(saved.getFirst());
         }catch(RuntimeException e){readError=true;}
     }
 
     boolean sync(){return write(new ArrayList<>(saved));}
+
+    private void importLegacy(){
+        var legacy=new AfkBook(file);
+        if(legacy.readError||!Files.isRegularFile(file))throw new IllegalArgumentException();
+        List<Plan> next=new ArrayList<>(saved);
+        for(var plan:legacy.saved){
+            if(next.stream().anyMatch(p->p.id.equals(plan.id)))throw new IllegalArgumentException();
+            next.add(plan);
+        }
+        long now=System.currentTimeMillis();
+        store.putAll(List.of(new OrderStore.Row(profile,"portfolios","plans",now,JSON.toJson(next)),
+                new OrderStore.Row("_meta","migration","v02",now,JSON.toJson(profile))));
+        saved.clear();saved.addAll(next);
+        importPending=false;
+    }
+    boolean confirmImport(String scope){
+        if(!importPending||readError||!scope.equals(profile))return false;
+        try{
+            var markers=store.list("_meta","migration");
+            if(markers.isEmpty())return false;
+            String owner=OrderRecords.owner(markers.getFirst().json());
+            if(owner!=null&&!scope.equals(owner))return false;
+            importLegacy();
+            if(current==null&&!saved.isEmpty())select(saved.getFirst());
+            return true;
+        }catch(RuntimeException failed){return false;}
+    }
 
     void select(Plan plan){
         current=plan;

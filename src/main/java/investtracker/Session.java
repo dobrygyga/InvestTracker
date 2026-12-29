@@ -70,6 +70,10 @@ public final class Session {
     private double tax = 0.0125;
     private long started = -1;
     record Trade(boolean auction,boolean purchase,String item,int quantity,double amount,long time){}
+    static boolean validTrade(String item,int quantity,double amount,long time){
+        return item!=null&&!item.isBlank()&&item.length()<=128&&item.chars().noneMatch(Character::isISOControl)
+                &&quantity>0&&validAmount(amount)&&time>=0;
+    }
     java.util.function.Consumer<Trade> onTrade;
     Runnable onReset;
     synchronized void clearHistory(){
@@ -237,8 +241,7 @@ public final class Session {
      */
     public synchronized boolean record(boolean auction, boolean purchase, String item, int quantity,
                                        double amount, long nowMillis) {
-        if (item == null || item.isBlank() || item.length() > 128 || item.chars().anyMatch(Character::isISOControl)
-            || quantity <= 0 || !validAmount(amount) || nowMillis < 0) return false;
+        if (!validTrade(item,quantity,amount,nowMillis)) return false;
         item = item.strip();
         Ledger ledger = auction ? auctions : bazaar;
         Position position = ledger.stock.get(item);

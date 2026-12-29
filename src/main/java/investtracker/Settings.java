@@ -14,9 +14,10 @@ final class Settings {
     final Set<String> favorites=new TreeSet<>();
     boolean ioError;
 
-    Settings(Path path) {
+    Settings(Path path){this(path,path==null);}
+    Settings(Path path,boolean standalone) {
         this.path=path;
-        afk=new AfkBook(path==null?null:path.resolveSibling("investtracker-portfolios.json"));
+        afk=new AfkBook(path==null?null:path.resolveSibling("investtracker-portfolios.json"),standalone);
         if(path==null || !Files.isRegularFile(path)) return;
         Properties p=new Properties();
         try (var r=Files.newBufferedReader(path)) {

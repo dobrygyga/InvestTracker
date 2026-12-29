@@ -16,6 +16,7 @@ final class OrderTracker implements AutoCloseable {
     static final class Order {
         String id=UUID.randomUUID().toString(),item="",product="",portfolio="",planId="",source="",state="ACTIVE";
         boolean buy,exact,needsReview;
+        String historicalPlanId="",historicalPortfolio="";
         OrderParser.Numbers reading;
         transient boolean outbid,continuous;
         int quantity,filled=-1,claimed,claimedMinimum;
@@ -68,7 +69,7 @@ final class OrderTracker implements AutoCloseable {
     }
     record Event(long time,String text,String source,OrderParser.Numbers numbers,
                  OrderParser.Precision moneyPrecision){}
-    private record Journal(String order,Event event){}
+    record Journal(String order,Event event){}
     record Advice(double best,double suggested,double sell,double keep,double replace,double cancel,
                   int minutes,int faster,double opportunity,String recommendation){}
     static final Gson JSON=new Gson();
@@ -96,7 +97,10 @@ final class OrderTracker implements AutoCloseable {
     }
     void initialize(Path dir){
         try{store=new OrderStore(dir);reload();}
-        catch(RuntimeException|LinkageError e){error="SQLite недоступна • изменения не сохраняются";}
+        catch(RuntimeException|LinkageError e){
+            settings.afk.bind(null,profile,false);
+            error=e instanceof OrderStore.InvalidData?e.getMessage():"SQLite недоступна • изменения не сохраняются";
+        }
     }
     long generation(){return generation;}
     List<Order> orders(){return rows;}
@@ -138,14 +142,17 @@ final class OrderTracker implements AutoCloseable {
         session.onReset=null;session.onTrade=null;session.reset();
         runId=UUID.randomUUID().toString();
         rows.clear();history.clear();advice.clear();recent.clear();lastMarket=0;alerts.reset();
-        if(store==null)return;
+        if(store==null){settings.afk.bind(null,profile,false);return;}
         try{
             error="";
             settings.afk.bind(store,profile,!profile.endsWith(":unknown")&&!profile.equals("local:offline"));
+            if(settings.afk.readError)throw new IllegalStateException();
             for(var row:store.list(profile,"orders")){
                 Order o=JSON.fromJson(row.json(),Order.class);
-                if(o.quantity<=0||o.item.isBlank()||o.filled>o.quantity||!row.id().equals(o.id))
-                    throw new IllegalStateException();
+                if(!o.planId.isEmpty()&&settings.afk.saved.stream().noneMatch(p->p.id.equals(o.planId))){
+                    o.historicalPlanId=o.planId;o.historicalPortfolio=o.portfolio;
+                    o.planId="";o.portfolio="";
+                }
                 // A player could have changed orders offline. Wait for an observation.
                 if(o.state.equals("ACTIVE"))o.state="UNKNOWN";
                 rows.add(o);
@@ -181,7 +188,7 @@ final class OrderTracker implements AutoCloseable {
             // Keep only totals required by ongoing portfolios, never their deleted order IDs.
             for(var plan:settings.afk.saved)for(var r:plan.rows)for(var o:rows){
                 if(o.open()||!o.planId.equals(plan.id)||!o.product.equals(r.flip().id())||o.filled<=0)continue;
-                if(o.buy){r.archivedBought+=o.filled;r.archivedCost+=o.filled*o.price;}
+                if(o.buy)r.archivePurchase(o);
                 else r.archivedSold+=o.filled;
             }
             store.clearHistory(profile,JSON.toJson(settings.afk.saved));
@@ -409,7 +416,7 @@ final class OrderTracker implements AutoCloseable {
         if(o.open())o.state=o.filled==o.quantity?"FILLED":"ACTIVE";
         if(!o.active()||full){o.outbid=false;o.continuous=false;}
         if(o.product.isEmpty())o.product=product(o.item);
-        if(o.planId.isEmpty()&&o.active()){
+        if(o.planId.isEmpty()&&o.historicalPlanId.isEmpty()&&o.active()){
             if(o.buy)autoLink(o);
             else if(o.continuous)linkSale(o);
         }
@@ -478,7 +485,7 @@ final class OrderTracker implements AutoCloseable {
                 var f=r.flip();
                 if(!sale.product.isEmpty()?!sale.product.equals(f.id()):!key(sale.item).equals(key(f.name())))continue;
                 if(Math.abs(sale.cost-r.paid)>.001)continue;
-                long claimed=r.archivedBought+rows.stream().filter(v->v.buy&&v.planId.equals(p.id)&&v.product.equals(f.id()))
+                long claimed=r.confirmedClaims()+rows.stream().filter(v->v.buy&&!v.state.equals("FLIPPED")&&v.planId.equals(p.id)&&v.product.equals(f.id()))
                         .mapToLong(v->Math.max(0,v.claimed)).sum();
                 if(claimed-sold(p,r,true)<sale.quantity)continue;
                 if(candidate!=null)return;

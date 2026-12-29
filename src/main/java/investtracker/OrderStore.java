@@ -11,7 +11,7 @@ import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 /**
  * One local SQLite connection per installation. All times are epoch milliseconds.
  * A record belongs to a profile and a collection, e.g. orders, events, portfolios.
- * The caller owns the JSON schema, SQLite enforces valid JSON and unique keys.
+ * OrderRecords checks the v1 payloads on open and before restoring any profile.
  */
 final class OrderStore implements AutoCloseable {
     record Row(String profile,String type,String id,long time,String json) {
@@ -60,7 +60,7 @@ final class OrderStore implements AutoCloseable {
                     s.execute("PRAGMA application_id="+APP_ID);
                     s.execute("PRAGMA user_version="+VERSION);
                 });
-            }else checkDatabase(s,"main");
+            }else transaction(()->checkDatabase(s,"main"));
         }
     }
     private static int integer(Statement s,String sql)throws SQLException{
@@ -69,11 +69,34 @@ final class OrderStore implements AutoCloseable {
             return rs.getInt(1);
         }
     }
-    private static void checkDatabase(Statement s,String schema)throws SQLException{
+    private static String checkDatabase(Statement s,String schema)throws SQLException{
         if(integer(s,"PRAGMA "+schema+".application_id")!=APP_ID
-                ||integer(s,"PRAGMA "+schema+".user_version")!=VERSION
-                ||integer(s,"SELECT count(*) FROM "+schema+".sqlite_schema WHERE type='table' AND name='records'")!=1)
-            throw new SQLException("Unrecognized database or schema version");
+                ||integer(s,"PRAGMA "+schema+".user_version")!=VERSION)
+            throw new InvalidData("Несовместимая версия базы InvestTracker");
+        if(integer(s,"SELECT count(*) FROM "+schema+".sqlite_schema WHERE type IN ('trigger','view')")!=0
+                ||integer(s,"SELECT count(*) FROM pragma_table_list WHERE schema='"+schema+
+                    "' AND name='records' AND type='table' AND strict=1 AND ncol=5 AND wr=0")!=1)
+            throw new InvalidData("Неверная структура базы InvestTracker");
+        try(ResultSet rs=s.executeQuery("PRAGMA "+schema+".table_info(records)")){
+            int i=0;
+            for(String name:List.of("profile","type","id","time","json")){
+                if(!rs.next()||!name.equals(rs.getString("name"))||rs.getInt("notnull")!=1
+                        ||rs.getInt("pk")!=(i<3?i+1:0)
+                        ||!(i==3?"INTEGER":"TEXT").equalsIgnoreCase(rs.getString("type")))
+                    throw new InvalidData("Неверные поля или ключи базы InvestTracker");
+                i++;
+            }
+        }
+        try(ResultSet rs=s.executeQuery("PRAGMA "+schema+".quick_check")){
+            if(!rs.next()||!"ok".equals(rs.getString(1)))throw new InvalidData("Повреждена база SQLite");
+        }
+        try(ResultSet rs=s.executeQuery("SELECT profile,type,id,time,json FROM "+schema+
+                ".records ORDER BY profile, CASE type WHEN 'portfolios' THEN 0 WHEN 'orders' THEN 1 ELSE 2 END")){
+            return OrderRecords.validate(rs);
+        }
+    }
+    static final class InvalidData extends IllegalStateException {
+        InvalidData(String message){super(message);}
     }
     @FunctionalInterface private interface Change {void run()throws SQLException;}
     private void transaction(Change change)throws SQLException{
@@ -153,15 +176,24 @@ final class OrderStore implements AutoCloseable {
 
     // VACUUM INTO makes a consistent standalone copy even with outstanding SQLite journal files.
     synchronized Path backup(){
+        Path tmp=snapshot();
+        try{return publish(tmp);}finally{discard(tmp);}
+    }
+    private static void discard(Path tmp){
+        try{Files.deleteIfExists(tmp);}catch(IOException ignored){/* Unpublished .tmp, never offered for restore. */}
+    }
+    private Path publish(Path tmp){
+        try{return Files.move(tmp,backups.resolve("orders-"+System.currentTimeMillis()+"-"+UUID.randomUUID()+".db"));}
+        catch(IOException e){throw failure(e);}
+    }
+    private Path snapshot(){
         try{
             Files.createDirectories(backups);
             Path tmp=Files.createTempFile(backups,"snapshot-",".tmp");
-            try{
-                try(PreparedStatement p=db.prepareStatement("VACUUM INTO ?")){
-                    p.setString(1,tmp.toUri().toASCIIString());p.execute();
-                }
-                return Files.move(tmp,backups.resolve("orders-"+System.currentTimeMillis()+"-"+UUID.randomUUID()+".db"));
-            }finally{Files.deleteIfExists(tmp);}
+            try(PreparedStatement p=db.prepareStatement("VACUUM INTO ?")){
+                p.setString(1,tmp.toUri().toASCIIString());p.execute();
+                return tmp;
+            }catch(SQLException|RuntimeException failed){discard(tmp);throw failed;}
         }catch(IOException | SQLException e){throw failure(e);}
     }
     synchronized Path latestBackup(){
@@ -177,25 +209,39 @@ final class OrderStore implements AutoCloseable {
         Path source=backup.toAbsolutePath().normalize();
         if(!backups.equals(source.getParent())||!Files.isRegularFile(source,NOFOLLOW_LINKS)
                 ||!source.getFileName().toString().endsWith(".db"))throw new IllegalArgumentException("Expected local backup");
+        Path safety=snapshot();
         try(Statement s=db.createStatement()){
             try(PreparedStatement attach=db.prepareStatement("ATTACH DATABASE ? AS recovery")){
                 attach.setString(1,source.toUri().toASCIIString()+"?mode=ro");attach.execute();
             }
             try{
-                checkDatabase(s,"recovery");
-                try(ResultSet rs=s.executeQuery("PRAGMA recovery.quick_check")){
-                    if(!rs.next()||!"ok".equals(rs.getString(1)))throw new SQLException("Damaged backup");
-                }
-                backup();
                 transaction(()->{
+                    String incoming=checkDatabase(s,"recovery");
+                    String owner=null;
+                    try(ResultSet rs=s.executeQuery("SELECT json FROM main.records WHERE profile='_meta' AND type='migration' AND id='v02'")){
+                        if(rs.next())owner=OrderRecords.owner(rs.getString(1));
+                    }
+                    if(owner!=null && incoming!=null && !owner.equals(incoming))
+                        throw new InvalidData("Разные владельцы старого файла портфелей");
+                    publish(safety);
                     s.executeUpdate("DELETE FROM main.records");
                     s.executeUpdate("""
                         INSERT INTO main.records(profile,type,id,time,json)
                         SELECT profile,type,id,time,json FROM recovery.records ORDER BY rowid
                         """);
+                    // A NULL JSON value is a durable hold, never an invitation to auto-import.
+                    try(PreparedStatement guard=db.prepareStatement("""
+                        INSERT INTO main.records(profile,type,id,time,json) VALUES('_meta','migration','v02',?,?)
+                        ON CONFLICT(profile,type,id) DO UPDATE SET json=excluded.json
+                        """)){
+                        guard.setLong(1,System.currentTimeMillis());
+                        guard.setString(2,OrderTracker.JSON.toJson(owner!=null?owner:incoming));
+                        guard.executeUpdate();
+                    }
                 });
             }finally{s.execute("DETACH DATABASE recovery");}
         }catch(SQLException e){throw failure(e);}
+        finally{discard(safety);}
     }
     Path export(String profile,boolean csv){return export(profile,null,0,csv);}
     Path export(String profile,String type,long since,boolean csv){return export(profile,type,since,Long.MAX_VALUE,csv);}
@@ -221,7 +267,7 @@ final class OrderStore implements AutoCloseable {
             while(rs.next()){
                 j.beginObject().name("profile").value(rs.getString(1)).name("type").value(rs.getString(2))
                  .name("id").value(rs.getString(3)).name("time").value(rs.getLong(4))
-                 .name("data").jsonValue(rs.getString(5)).endObject();
+                 .name("data").jsonValue(OrderRecords.export(rs.getString(2),rs.getString(5))).endObject();
             }
             j.endArray();
         }
@@ -231,7 +277,7 @@ final class OrderStore implements AutoCloseable {
         Set<String> columns=new TreeSet<>();
         try(ResultSet rs=p.executeQuery()){
             while(rs.next()){
-                var data=JsonParser.parseString(rs.getString(5));
+                var data=JsonParser.parseString(OrderRecords.export(rs.getString(2),rs.getString(5)));
                 if(data.isJsonObject())columns.addAll(data.getAsJsonObject().keySet());
             }
         }
@@ -240,7 +286,7 @@ final class OrderStore implements AutoCloseable {
         out.write("\r\n");
         try(ResultSet rs=p.executeQuery()){
             while(rs.next()){
-                String json=rs.getString(5);
+                String json=OrderRecords.export(rs.getString(2),rs.getString(5));
                 out.write(cell(rs.getString(1))+","+cell(rs.getString(2))+","+cell(rs.getString(3))+","
                         +rs.getLong(4)+","+cell(json));
                 var data=JsonParser.parseString(json);

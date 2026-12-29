@@ -199,7 +199,8 @@ final class OrderPanel {
         p.box(293,288,1147,85,12,BLOCK);
         p.text("Заполнение",313,310,17,GRAY);p.bold(amount(row),313,344,24,FG);
         progress(p,row,577,326,711,18);p.end(percent(row),1417,335,27,FG);
-        p.symbol(5,315,400,GRAY);p.fit(observation(row,now),340,400,18,GRAY,680);
+        String history=row.historicalPlanId.isEmpty()?"":"Удалённый портфель «"+row.historicalPortfolio+"»  ·  ";
+        p.symbol(5,315,400,GRAY);p.fit(history+observation(row,now),340,400,18,GRAY,680);
         p.end("Забрано  "+(row.claimed>=0?number(row.claimed):"—"),1420,400,18,FG);
         p.line(298,424,1436,424,LINE,1);
         p.line(855,440,855,632,LINE,1);

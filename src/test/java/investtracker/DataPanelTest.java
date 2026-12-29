@@ -33,10 +33,10 @@ public final class DataPanelTest {
         String profile=tracker.profile,other="test-account:lemon";
         assert profile.equals("test-account:apple"):profile;
         var db=tracker.store;
-        db.put(new Row(profile,"transactions","last-trade",now,"{}"));
-        db.put(new Row(profile,"transactions","old-trade",now-9*86400000L,"{}"));
-        db.put(new Row(profile,"sessions","another-type",now,"{}"));
-        db.put(new Row(other,"transactions","another-account",now,"{}"));
+        db.put(trade(profile,"last-trade",now));
+        db.put(trade(profile,"old-trade",now-9*86400000L));
+        db.put(tracker.row("sessions","another-type",now,new Session.Snapshot(1,0,1,0,"Coal","Куплено",1,1)));
+        db.put(trade(other,"another-account",now));
         click(560,620);click(320,447); // Transactions
         click(812,625);click(730,355); // Seven days
         save(1280,628);save(1070,628);
@@ -52,7 +52,7 @@ public final class DataPanelTest {
         save(1000,550);
         assert db.latestBackup()!=null;
         if(args.length>0)ImageIO.write(image,"png",Path.of(args[0],"data.png").toFile());
-        db.put(new Row(profile,"transactions","after-backup",now,"{}"));
+        db.put(trade(profile,"after-backup",now));
         click(1250,550);click(420,540); // Cancel restoration
         assert db.count(profile,"transactions")==3;
         click(1250,550);click(622,542);
@@ -66,6 +66,9 @@ public final class DataPanelTest {
         click(466,685);click(622,542);
         assert db.count(profile,"sessions")==0 && db.count(profile,"transactions")==0;
         assert db.count(other,"transactions")==1;
+    }
+    private static Row trade(String profile,String id,long time){
+        return new Row(profile,"transactions",id,time,OrderTracker.JSON.toJson(new Session.Trade(false,true,"Coal",1,4,time)));
     }
     public static void main(String[] args)throws Exception{
         var test=new DataPanelTest();
