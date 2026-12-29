@@ -25,6 +25,9 @@ final class DataPanel {
     private Path lastBackup;
     private boolean available,copying;
     private CompletableFuture<Path> task;
+    private record Summary(long bytes,Path backup,long orders,long trades,long sessions){}
+    private CompletableFuture<Summary> summary;
+    private OrderTracker.Context summaryContext;
 
     DataPanel(Dashboard ui){this.ui=ui;}
 
@@ -47,6 +50,23 @@ final class DataPanel {
         var db=ui.orders.store;
         String key=ui.orders.profile;
         if(ui.orders.uncertain()){available=false;refreshAt=0;return;}
+        if(ui.orders.async()){
+            if(!ui.orders.current(summaryContext)){summary=null;refreshAt=0;available=false;}
+            if(summary!=null&&summary.isDone()){
+                try{
+                    var result=summary.join();
+                    bytes=result.bytes;lastBackup=result.backup;orders=result.orders;
+                    trades=result.trades;sessions=result.sessions;available=true;
+                }catch(RuntimeException e){ui.message("Не удалось прочитать сводку SQLite");}
+                summary=null;
+            }
+            if(summary==null&&now>=refreshAt&&ui.orders.ready()&&!ui.orders.queue.paused){
+                summaryContext=ui.orders.context();refreshAt=now+5000;
+                summary=ui.orders.queue.read(s->new Summary(s.size(),s.latestBackup(),s.count(key,"orders"),
+                        s.count(key,"transactions"),s.count(key,"sessions")));
+            }
+            return;
+        }
         if(now<refreshAt && Objects.equals(loadedProfile,key))return;
         loadedProfile=key;refreshAt=now+5000;available=false;
         if(db==null)return;
@@ -62,7 +82,8 @@ final class DataPanel {
         long since=days==0?0:Math.max(0,now-days*86_400_000L);
         copying=backup;
         taskContext=ui.orders.context();
-        task=CompletableFuture.supplyAsync(()->backup?db.backup():db.export(key,collection,since,csv));
+        task=ui.orders.async()?ui.orders.queue.read(s->backup?s.backup():s.export(key,collection,since,csv)):
+                CompletableFuture.supplyAsync(()->backup?db.backup():db.export(key,collection,since,csv));
     }
     private void confirm(Page requested){
         confirmContext=ui.orders.context();confirmation=confirmContext.profile();page=requested;
@@ -72,6 +93,17 @@ final class DataPanel {
             ui.message("Профиль изменился. Действие отменено");dismiss();return;
         }
         var tracker=ui.orders;
+        if(tracker.async()){
+            var request=confirmContext;
+            var op=LedgerQueue.Service.valueOf(page.name());
+            tracker.queue.service(op,lastBackup).whenComplete((message,e)->{
+                refreshAt=0;
+                if(!tracker.current(request)&&!(op==LedgerQueue.Service.RESTORE&&
+                        request.profile().equals(tracker.profile)&&request.connection()==tracker.context().connection()))return;
+                ui.message(e==null?message:e instanceof OrderStore.InvalidData?e.getMessage():"Операция отменена • проверь базу и профиль");
+            });
+            dismiss();return;
+        }
         try{
             if(page==Page.IMPORT){
                 ui.message(ui.s.afk.confirmImport(confirmation)?"Портфели перенесены":"Не удалось перенести портфели");
@@ -179,6 +211,7 @@ final class DataPanel {
             p.mid("Проверь имя в игре и нажми «Указать профиль»",857,510,19,GRAY);
             return;
         }
+        if(!available&&summary!=null){p.mid("Читаю сводку SQLite…",857,459,25,ACC);return;}
         if(!available){
             p.fit(ui.orders.error.isEmpty()?"База SQLite недоступна":ui.orders.error,302,459,23,AMBER,1110);
             p.mid("Проверь доступ к config/investtracker и перезапусти игру",857,510,19,GRAY);

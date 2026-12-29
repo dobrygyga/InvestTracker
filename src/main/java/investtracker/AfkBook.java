@@ -12,7 +12,7 @@ final class AfkBook {
     static final long LIMIT=15_000_000_000L;
     static final int WEEK=7*24*60;
     private static final Gson JSON=new Gson();
-    private final Path file;
+    private Path file;
     private OrderStore store;
     private String profile;
     final List<Plan> saved=new ArrayList<>();
@@ -20,6 +20,31 @@ final class AfkBook {
     Config config=new Config();
     long purse=-1;
     boolean readError,importPending;
+    java.util.function.Predicate<List<Plan>> enqueue;
+    void copyFrom(AfkBook source,boolean opening){
+        file=source.file;
+        store=source.store;profile=source.profile;readError=source.readError;importPending=source.importPending;
+        String selected=current==null?null:current.id;
+        boolean wasSaved=saved.contains(current);
+        saved.clear();
+        for(Plan p:source.saved){
+            Plan q=new Plan(p.options,p.started,p.stamp,p.funds,p.tax,List.of());
+            q.id=p.id;q.status=p.status;
+            for(Position r:p.rows){
+                Position s=new Position(r.pick);
+                s.locked=r.locked;s.filled=r.filled;s.booked=r.booked;s.paid=r.paid;
+                s.archivedBought=r.archivedBought;s.archivedSold=r.archivedSold;s.archivedCost=r.archivedCost;
+                s.archivedClaimed=r.archivedClaimed;s.archivedClaimedMinimum=r.archivedClaimedMinimum;
+                q.rows.add(s);
+            }
+            saved.add(q);
+        }
+        if(opening)select(saved.isEmpty()?null:saved.getFirst());
+        else if(selected!=null){
+            Plan replacement=saved.stream().filter(p->p.id.equals(selected)).findFirst().orElse(null);
+            if(wasSaved||replacement!=null)current=replacement;
+        }
+    }
     int view;
 
     enum Status {
@@ -227,6 +252,7 @@ final class AfkBook {
     }
     private boolean write(List<Plan> next){
         if(readError)return false;
+        if(enqueue!=null)return enqueue.test(next);
         try{
             if(store!=null){
                 store.put(new OrderStore.Row(profile,"portfolios","plans",System.currentTimeMillis(),JSON.toJson(next)));

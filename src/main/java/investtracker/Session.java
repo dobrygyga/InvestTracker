@@ -55,6 +55,17 @@ public final class Session {
         String stage = "";
         int done;
         int total;
+        Ledger copy(){
+            Ledger out=new Ledger();
+            out.profit=profit;out.invested=invested;out.completed=completed;
+            out.item=item;out.stage=stage;out.done=done;out.total=total;
+            stock.forEach((name,p)->{
+                Position q=new Position();
+                q.bought=p.bought;q.sold=p.sold;q.lots.addAll(p.lots);
+                out.stock.put(name,q);
+            });
+            return out;
+        }
     }
 
     // Retain just enough context to price a direct Buy Order -> Sell Offer flip.
@@ -100,6 +111,15 @@ public final class Session {
         onTrade=null;onReset=null;reset();
         current=bazaar=staged.bazaar;
         auctions=staged.auctions;
+    }
+    // Immutable lots, pending orders and log entries can be shared across snapshots.
+    synchronized void copyFrom(Session source){
+        bazaar=source.bazaar.copy();auctions=source.auctions.copy();
+        current=source.current==source.bazaar?bazaar:auctions;
+        started=source.started;tax=source.tax;
+        orders.clear();orders.putAll(source.orders);
+        recentlySeen.clear();recentlySeen.putAll(source.recentlySeen);
+        events.clear();events.addAll(source.events);
     }
     synchronized List<Trade> stock(){
         var result=new java.util.ArrayList<Trade>();

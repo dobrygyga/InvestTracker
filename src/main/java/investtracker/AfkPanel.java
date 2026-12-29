@@ -107,7 +107,10 @@ final class AfkPanel {
             ui.hit(x,207,232,50,()->tab(idx));
         }
         if(pending!=null){p.mid("Сравниваю объёмы, цены и риски…",863,466,26,ACC);return;}
-        if(manage!=null){manager(manage);return;}
+        if(manage!=null){
+            manage=book.saved.stream().filter(v->v.id.equals(manage.id)).findFirst().orElse(null);
+            if(manage!=null){manager(manage);return;}
+        }
         if(detail!=null){details(detail);return;}
         if(verify){checkOrders(book.current);return;}
         switch(book.view){
@@ -241,7 +244,7 @@ final class AfkPanel {
             ui.message("Проверь занятые слоты и уровень Bazaar Flipper");return false;
         }
         if(!book.save(plan)){ui.message("Не удалось записать файл портфелей");return false;}
-        ui.message("Портфель сохранён на этом компьютере");return true;
+        ui.message(ui.orders.async()?"Сохраняю портфель…":"Портфель сохранён на этом компьютере");return true;
     }
     private void empty(){
         p.mid("Сначала сформируй портфель",860,432,27,FG);

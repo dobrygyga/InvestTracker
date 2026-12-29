@@ -5,7 +5,7 @@ import java.io.*;
 import java.nio.file.*;
 
 final class Settings {
-    private final Path path;
+    final Path path;
     final AfkBook afk;
     int quantity=1000, level=0, ahFee=3, hudScale=100, minRoi=0, maxRisk=100;
     long budget=10_000_000L;

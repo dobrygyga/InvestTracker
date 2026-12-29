@@ -51,7 +51,7 @@ public final class InvestTracker implements ClientModInitializer {
         icons=new ItemIcons(market);
         settings=new Settings(FabricLoader.getInstance().getConfigDir().resolve("investtracker.properties"));
         orders=new OrderTracker(settings,session,market);
-        orders.initialize(FabricLoader.getInstance().getConfigDir().resolve("investtracker"));
+        orders.start(FabricLoader.getInstance().getConfigDir().resolve("investtracker"));
         orders.alerts.output=this::notifyPlayer;
         orders.onProfileChange=()->{hudTime=0;shown=List.of();windows.dismiss();};
         HudElementRegistry.addLast(id("alerts"),(g,dt)->{
@@ -61,8 +61,9 @@ public final class InvestTracker implements ClientModInitializer {
                 KeyMapping.Category.register(id("market"))));
         ClientTickEvents.END_CLIENT_TICK.register(mc->{
             if(!hypixel(mc))orders.disconnect();
-            else if(mc.player!=null){
-                orders.connect(mc.player.getUUID().toString(),mc.getConnection());
+            else if(mc.player!=null)orders.connect(mc.player.getUUID().toString(),mc.getConnection());
+            orders.tick();
+            if(hypixel(mc)&&mc.player!=null){
                 long now=System.currentTimeMillis();
                 if(now>=pollAt){
                     pollAt=now+500;
@@ -98,7 +99,7 @@ public final class InvestTracker implements ClientModInitializer {
             if(screen instanceof ContainerScreen || kind!=0)attachPanel(screen,kind);
         });
         ClientLifecycleEvents.CLIENT_STOPPING.register(mc->{
-            windows.close();market.close();orders.close();
+            orders.close();windows.close();market.close();
         });
     }
 

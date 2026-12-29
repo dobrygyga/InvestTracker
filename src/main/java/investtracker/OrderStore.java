@@ -248,6 +248,10 @@ final class OrderStore implements AutoCloseable {
                         INSERT INTO main.records(profile,type,id,time,json)
                         SELECT profile,type,id,time,json FROM recovery.records ORDER BY rowid
                         """);
+                    // Verify every copied key and payload while a mismatch can still roll back.
+                    if(integer(s,"SELECT EXISTS(SELECT * FROM main.records EXCEPT SELECT * FROM recovery.records)")!=0
+                            ||integer(s,"SELECT EXISTS(SELECT * FROM recovery.records EXCEPT SELECT * FROM main.records)")!=0)
+                        throw new InvalidData("Расхождение при восстановлении базы");
                     // A NULL JSON value is a durable hold, never an invitation to auto-import.
                     try(PreparedStatement guard=db.prepareStatement("""
                         INSERT INTO main.records(profile,type,id,time,json) VALUES('_meta','migration','v02',?,?)

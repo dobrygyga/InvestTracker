@@ -13,7 +13,14 @@ final class OrderTracker implements AutoCloseable {
     // newly observed quantities on the same order, once, within this session.
     private static final long CLAIM_REORDER_MS=5_000;
     private record MenuClaim(int quantity,long time){}
-    static final class Order {
+    static final class Order implements Cloneable {
+        Order copy(){
+            try{
+                Order copy=(Order)super.clone();
+                if(pendingClaims!=null)copy.pendingClaims=new ArrayDeque<>(pendingClaims);
+                return copy;
+            }catch(CloneNotSupportedException impossible){throw new AssertionError(impossible);}
+        }
         String id=UUID.randomUUID().toString(),item="",product="",portfolio="",planId="",source="",state="ACTIVE";
         boolean buy,exact,needsReview;
         String historicalPlanId="",historicalPortfolio="";
@@ -81,6 +88,10 @@ final class OrderTracker implements AutoCloseable {
     private final Market market;
     final Alerts alerts=new Alerts(this);
     OrderStore store;
+    LedgerQueue queue;
+    private List<OrderStore.Row> batch;
+    private final List<Alerts.Notice> signals=new ArrayList<>();
+    List<Alerts.Notice> signals(){return List.copyOf(signals);}
     String profile="local:offline",error="";
     private String runId=UUID.randomUUID().toString();
     private long lastMarket;
@@ -94,6 +105,110 @@ final class OrderTracker implements AutoCloseable {
     OrderTracker(){this(new Settings(null),new Session(),new Market());}
     OrderTracker(Settings settings,Session session,Market market){
         this.settings=settings;this.session=session;this.market=market;
+    }
+    void start(Path dir){
+        queue=new LedgerQueue(this,dir,settings.path);
+        settings.afk.enqueue=plans->queue.plans(plans);
+    }
+    void tick(){
+        if(queue!=null){
+            queue.poll();
+            if(!pending.isEmpty()&&observing())replay();
+        }
+    }
+    // Each worker calculation starts from the preceding commit. The mutable draft
+    // is never shared with the client or retried after an aborted transaction.
+    OrderTracker worker(OrderStore db,Path config,Context c){
+        var w=new OrderTracker(new Settings(config),new Session(),market);
+        w.store=db;w.connection=c.connection;w.generation=c.generation;w.profile=c.profile;
+        w.account=c.profile.equals("local:offline")?"":c.profile.split(":",2)[0];
+        w.loading=true;
+        w.publish(c,db.loadProfile(c.profile));
+        if(!w.ready())throw new IllegalStateException(w.error);
+        return w;
+    }
+    OrderTracker draft(){
+        var w=new OrderTracker(new Settings(null),new Session(),market);
+        w.store=store;w.connection=connection;w.generation=generation;w.profile=profile;
+        w.account=account;w.loaded=loaded;w.runId=runId;
+        w.copyState(this,false);
+        w.settings.afk.copyFrom(settings.afk,true);
+        w.batch=new ArrayList<>();
+        w.alerts.output=w.signals::add;
+        w.listen(w.loaded);
+        return w;
+    }
+    OrderTracker resume(Context c){
+        var next=draft();
+        next.generation=c.generation;next.loaded=c;next.listen(c);
+        next.batch=null;
+        return next;
+    }
+    private void copyState(OrderTracker from,boolean opening){
+        rows.clear();
+        for(Order o:from.rows)rows.add(o.copy());
+        history.clear();history.putAll(from.history);
+        recent.clear();recent.putAll(from.recent);
+        names=from.names;catalog=from.catalog;productsCount=from.productsCount;
+        advice.clear();advice.putAll(from.advice);
+        lastMarket=from.lastMarket;lastTax=from.lastTax;lastPage=from.lastPage;refresh=from.refresh;
+        session.copyFrom(from.session);alerts.copyFrom(from.alerts,opening);
+    }
+    void commit(){
+        if(!error.isEmpty())throw new IllegalStateException(error);
+        if(!batch.isEmpty())store.putAll(batch);
+        batch=null;
+    }
+    void display(Context c,OrderTracker result,boolean opening,boolean plansChanged){
+        if(!current(c))return;
+        copyState(result,opening);
+        if(opening||plansChanged)settings.afk.copyFrom(result.settings.afk,opening);
+        loaded=c;loading=false;
+        if(!opening&&observing())for(var notice:result.signals)alerts.committed(notice.copy());
+        if(opening)replay();
+    }
+    void replacePlans(String json){
+        var plans=OrderRecords.plans(json);
+        settings.afk.saved.clear();settings.afk.saved.addAll(plans);
+        savePlans();
+    }
+    private void savePlans(){
+        if(batch!=null)put("portfolios","plans",System.currentTimeMillis(),settings.afk.saved);
+        else if(!settings.afk.sync())error="Не удалось записать портфель";
+    }
+    boolean plansChanged(){return batch.stream().anyMatch(r->r.type().equals("portfolios"));}
+    void updateAlerts(List<OrderStore.Row> changes){
+        for(var row:changes){
+            if(row.type().equals("alerts"))alerts.options=JSON.fromJson(row.json(),Alerts.Options.class);
+            else if(row.type().equals("notifications"))
+                alerts.notices.stream().filter(n->n.id.equals(row.id())).forEach(n->n.read=true);
+            else throw new IllegalArgumentException(row.type());
+        }
+        write(changes);
+    }
+    void resetSession(){
+        if(queue!=null){
+            Context request=context();
+            queue.service(LedgerQueue.Service.RESET,null).exceptionally(e->{
+                if(current(request))error="Не удалось сбросить сессию • проверь профиль";
+                return "";
+            });
+        }
+        else session.reset();
+    }
+    boolean importLegacy(){return settings.afk.confirmImport(profile);}
+    boolean async(){return queue!=null;}
+    private boolean reviewAfterPause;
+    void afterPause(boolean restored){
+        if(restored){
+            for(Pending p:pending)p.source=new Context(p.source.connection,p.source.profile,store.generation(),p.source.generation);
+        }
+        if(!pending.isEmpty())reviewAfterPause=true;
+        if(restored||loading)reload();
+    }
+    private boolean canSubmit(){
+        return queue!=null&&!queue.paused&&!reviewAfterPause&&!uncertain()&&!account.isEmpty()
+                &&error.isEmpty()&&(loading||ready());
     }
     void initialize(Path dir){
         try{store=new OrderStore(dir);reload();}
@@ -117,14 +232,15 @@ final class OrderTracker implements AutoCloseable {
     private Context loaded;
     private Object network;
     Runnable onProfileChange=()->{};
-    Context context(){return new Context(connection,profile,store==null?-1:store.generation(),generation);}
+    private long database(){return store==null?(queue==null?-1:0):store.generation();}
+    Context context(){return new Context(connection,profile,database(),generation);}
     boolean current(Context c){
         return c!=null&&c.generation==generation&&c.connection==connection&&c.profile.equals(profile)
-                &&c.database==(store==null?-1:store.generation());
+                &&c.database==database();
     }
     boolean ready(){return current(loaded)&&!loading&&error.isEmpty();}
     boolean uncertain(){return disputed||profile.endsWith(":unknown");}
-    boolean observing(){return ready()&&!uncertain()&&!account.isEmpty();}
+    boolean observing(){return ready()&&!uncertain()&&!account.isEmpty()&&!reviewAfterPause&&(queue==null||!queue.paused);}
     void connect(String uuid){connect(uuid,null);}
     void connect(String uuid,Object channel){
         if(account.equals(uuid)&&network==channel)return;
@@ -136,7 +252,7 @@ final class OrderTracker implements AutoCloseable {
         network=null;account="";newConnection("local:offline");
     }
     private void newConnection(String scope){
-        connection++;pending.clear();overflow=false;
+        connection++;pending.clear();overflow=false;reviewAfterPause=false;
         manual=explicitProfile=disputed=false;candidate="";
         profile=scope;reload();
     }
@@ -168,7 +284,8 @@ final class OrderTracker implements AutoCloseable {
     boolean manualProfile(String name){
         name=name.strip().toLowerCase(Locale.ROOT);
         if(account.isEmpty()||name.equals("unknown")||!name.matches("[a-z0-9_]{1,24}( [a-z0-9_]{1,24})?"))return false;
-        manual=true;explicitProfile=false;confirm(account+":"+name);
+        if(queue!=null&&queue.paused)return false;
+        manual=true;explicitProfile=false;reviewAfterPause=false;confirm(account+":"+name);
         return true;
     }
     private void confirm(String scope){
@@ -202,6 +319,9 @@ final class OrderTracker implements AutoCloseable {
     }
     void reload(){
         Context request=beginLoad();
+        if(queue!=null&&!profile.endsWith(":unknown")){
+            queue.load(request,manual);return;
+        }
         if(store==null||profile.endsWith(":unknown")){
             loading=false;return;
         }
@@ -234,6 +354,10 @@ final class OrderTracker implements AutoCloseable {
         rows.addAll(data.orders);history.putAll(data.history);
         session.install(inventory);alerts.install(data);
         loaded=request;loading=false;
+        listen(request);
+        replay();
+    }
+    private void listen(Context request){
         session.onTrade=t->{
             if(!current(request)||!ready())return;
             write(List.of(row("transactions",UUID.randomUUID().toString(),t.time(),t),
@@ -245,7 +369,6 @@ final class OrderTracker implements AutoCloseable {
             runId=UUID.randomUUID().toString();
             put("stock","fifo",System.currentTimeMillis(),List.of());
         };
-        replay();
     }
     OrderStore.Row row(String type,String id,long time,Object object){
         return new OrderStore.Row(profile,type,id,time,JSON.toJson(object));
@@ -253,6 +376,8 @@ final class OrderTracker implements AutoCloseable {
     void put(String type,String id,long time,Object value){write(List.of(row(type,id,time,value)));}
     void write(List<OrderStore.Row> batch){
         if(!ready()||batch.stream().anyMatch(row->!profile.equals(row.profile())))return;
+        if(this.batch!=null){this.batch.addAll(batch);return;}
+        if(queue!=null){queue.change(w->w.updateAlerts(batch));return;}
         try{store.putAll(batch);}
         catch(RuntimeException e){error="Не удалось сохранить историю • проверь SQLite";}
     }
@@ -273,6 +398,7 @@ final class OrderTracker implements AutoCloseable {
         }catch(RuntimeException e){reload();error="Ошибка очистки • проверь резервную копию";return false;}
     }
     @Override public void close(){
+        if(queue!=null){queue.close();return;}
         connection++;pending.clear();loading=false;loaded=null;
         session.onTrade=null;session.onReset=null;
         if(store!=null)store.close();
@@ -284,7 +410,8 @@ final class OrderTracker implements AutoCloseable {
     private void log(Order o,long now,String text,OrderParser.Event input){
         var entry=new Journal(o.id,new Event(now,text,input==null?null:o.source,
                 input==null?null:input.numbers(),input==null?null:input.moneyPrecision()));
-        history.computeIfAbsent(o.id,k->new ArrayList<>()).addFirst(entry.event);
+        var events=new ArrayList<>(events(o.id));
+        events.addFirst(entry.event);history.put(o.id,events);
         write(List.of(row("orders",o.id,o.updated,o),row("events",UUID.randomUUID().toString(),now,entry)));
     }
     private static String key(String text){
@@ -322,7 +449,7 @@ final class OrderTracker implements AutoCloseable {
     // Only parsed order observations and recognised trade lines are held, in memory
     // for this connection. Never persist chat or a shared account:unknown FIFO.
     private final class Pending {
-        final Context source=context();
+        Context source=context();
         final String alternative=candidate;
         final long time;
         final OrderParser.Event event;
@@ -338,6 +465,8 @@ final class OrderTracker implements AutoCloseable {
     private boolean overflow;
     int pendingCount(){return pending.size();}
     String profileWarning(){
+        if(queue!=null&&queue.paused)return "Операция с базой • новые сделки потребуют сверки";
+        if(reviewAfterPause)return "Есть отложенные сделки • подтверди профиль";
         if(overflow)return "Не все операции сохранены • сверь профиль и ордера";
         if(profile.endsWith(":unknown"))return "Профиль не определён • Настройки → Управление данными";
         if(disputed)return "Профиль расходится с Tab • подтверди профиль в Управлении данными";
@@ -345,7 +474,7 @@ final class OrderTracker implements AutoCloseable {
         return "";
     }
     private void hold(long now,OrderParser.Event event,String trade,double tax,List<OrderParser.Event> menu){
-        if(account.isEmpty()||store==null)return;
+        if(account.isEmpty()||store==null&&queue==null)return;
         if(menu!=null&&!pending.isEmpty()&&current(pending.getLast().source)
                 &&pending.getLast().alternative.equals(candidate)
                 &&menu.equals(pending.getLast().menu))return;
@@ -359,6 +488,7 @@ final class OrderTracker implements AutoCloseable {
             Pending p=it.next();
             if(p.source.connection()!=connection||p.source.database()!=active.database()){it.remove();continue;}
             if(!profile.equals(p.target))continue;
+            if(queue!=null&&queue.depth()>=LedgerQueue.LIMIT)break;
             it.remove();
             if(p.menu!=null)scan(p.menu,p.time);
             else apply(p.event,p.trade,p.tax,p.time);
@@ -368,6 +498,11 @@ final class OrderTracker implements AutoCloseable {
         String detected=OrderParser.profile(text);
         if(!detected.isEmpty()){detect(detected,true);return;}
         var event=OrderParser.message(text);
+        if(queue!=null&&canSubmit()){
+            String trade=Session.tradeLine(text,event);
+            if(event!=null||trade!=null)apply(event,trade,tax,now);
+            return;
+        }
         if(!observing()){
             String trade=Session.tradeLine(text,event);
             if(event!=null||trade!=null)hold(now,event,trade,tax,null);
@@ -376,6 +511,10 @@ final class OrderTracker implements AutoCloseable {
         apply(event,text,tax,now);
     }
     private void apply(OrderParser.Event event,String text,double tax,long now){
+        if(queue!=null){
+            if(!queue.change(w->w.apply(event,text,tax,now)))hold(now,event,text,tax,null);
+            return;
+        }
         if(event!=null)process(event,now);
         if(text!=null&&observing()){
             session.setBazaarTax(tax);
@@ -384,6 +523,7 @@ final class OrderTracker implements AutoCloseable {
     }
     void conflict(long now){
         if(!observing())return;
+        if(queue!=null){queue.change(w->w.conflict(now));return;}
         alerts.send(Alerts.Kind.SYNC,null,"Данные расходятся • проверь Manage Orders",now);
     }
     private void conflict(Order o,long now){
@@ -396,6 +536,7 @@ final class OrderTracker implements AutoCloseable {
         alerts.send(Alerts.Kind.SYNC,o,"Прогресс расходится • проверь "+o.item,now);
     }
     void message(String text,long now){
+        if(queue!=null){receive(text,now,settings.tax(market.quad));return;}
         var e=OrderParser.message(text);
         if(e==null)return;
         if(!observing()){hold(now,e,null,0,null);return;}
@@ -485,6 +626,11 @@ final class OrderTracker implements AutoCloseable {
     // Only visible matching slots are reconciled. Paging or closing the GUI never cancels an order.
     void scan(List<OrderParser.Event> observations,long now){
         if(observations.isEmpty())return;
+        if(canSubmit()){
+            var copy=List.copyOf(observations);
+            if(!queue.change(w->w.scan(copy,now)))hold(now,null,null,0,copy);
+            return;
+        }
         if(!observing()){hold(now,null,null,0,List.copyOf(observations));return;}
         // First reserve exact matches. A changed duplicate in the first slot
         // must not take the unchanged order that is still visible further down.
@@ -610,6 +756,15 @@ final class OrderTracker implements AutoCloseable {
     }
     boolean link(Order o,AfkBook.Plan plan){
         if(!observing()||!rows.contains(o)||!o.planId.isEmpty()||!settings.afk.saved.contains(plan))return false;
+        if(queue!=null){
+            if(queue.depth()>0||position(o,plan)==null)return false;
+            String orderId=o.id,planId=plan.id;
+            return queue.change(w->{
+                var order=w.rows.stream().filter(v->v.id.equals(orderId)).findFirst().orElseThrow();
+                var target=w.settings.afk.saved.stream().filter(p->p.id.equals(planId)).findFirst().orElseThrow();
+                if(!w.link(order,target))throw new IllegalStateException("Invalid portfolio link");
+            });
+        }
         var slot=position(o,plan);
         if(slot==null)return false;
         attach(o,plan,slot);
@@ -664,13 +819,19 @@ final class OrderTracker implements AutoCloseable {
                         alerts.send(Alerts.Kind.READY,o,plan.options.name+" • куплены все позиции",now);
                 }
             }
-            if(!settings.afk.sync())error="Не удалось записать портфель";
+            savePlans();
             return;
         }
     }
 
     void monitor(long now){
         if(!observing())return;
+        if(queue!=null){
+            if(queue.depth()>0)return;
+            int level=settings.level,derpy=settings.derpy;
+            queue.change(w->{w.settings.level=level;w.settings.derpy=derpy;w.monitor(now);});
+            return;
+        }
         var raw=market.bz.raw;
         if(raw==null||!raw.has("lastUpdated")||now-raw.get("lastUpdated").getAsLong()>180000){
             advice.clear();for(var o:rows)o.outbid=false;lastMarket=0;return;

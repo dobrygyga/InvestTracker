@@ -23,7 +23,11 @@ final class Alerts {
         Set<Kind> off=EnumSet.of(Kind.PARTIAL);
         Set<Kind> sound=EnumSet.of(Kind.FILLED,Kind.READY,Kind.OUTBID,Kind.LOSS,Kind.SOLD);
     }
-    static final class Notice {
+    static final class Notice implements Cloneable {
+        Notice copy(){
+            try{return (Notice)super.clone();}
+            catch(CloneNotSupportedException impossible){throw new AssertionError(impossible);}
+        }
         String id=UUID.randomUUID().toString(),order,text;
         Kind kind;
         long time;
@@ -40,6 +44,18 @@ final class Alerts {
     Consumer<Notice> output=n->{};
     Alerts(OrderTracker tracker){this.tracker=tracker;}
     void reset(){options=new Options();clear();}
+    void copyFrom(Alerts source,boolean opening){
+        if(opening)visible.clear();
+        last.clear();last.putAll(source.last);
+        options=JSON.fromJson(JSON.toJsonTree(source.options),Options.class);
+        notices.clear();
+        for(Notice n:source.notices)notices.add(n.copy());
+    }
+    void committed(Notice n){
+        visible.addFirst(n);
+        while(visible.size()>Math.clamp(options.count,1,3))visible.removeLast();
+        output.accept(n);
+    }
     void clear(){notices.clear();visible.clear();last.clear();}
     void install(OrderRecords.Profile profile){
         clear();
@@ -68,9 +84,7 @@ final class Alerts {
         if(notices.size()>300)notices.removeLast();
         tracker.put("notifications",n.id,time,n);
         if(!options.quiet){
-            visible.addFirst(n);
-            while(visible.size()>Math.clamp(options.count,1,3))visible.removeLast();
-            output.accept(n);
+            committed(n);
         }
     }
     void market(Order o,Advice a,long now){

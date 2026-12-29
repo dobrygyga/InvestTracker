@@ -258,7 +258,7 @@ final class OrderPanel {
             p.text(plan.status.label,790,y+27,18,GRAY);
             p.end(money(plan.cost()),1210,y+27,19,FG);
             ui.button("Привязать",1241,y+6,183,42,false,()->{
-                if(ui.orders.link(row,plan)){escape();ui.message("Ордер привязан к портфелю");}
+                if(ui.orders.link(row,plan)){escape();ui.message(ui.orders.async()?"Сохраняю привязку…":"Ордер привязан к портфелю");}
                 else ui.message("Проверь предмет и свободный объём позиции в портфеле");
             });
         }

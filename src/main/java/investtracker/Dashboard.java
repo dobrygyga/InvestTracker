@@ -227,7 +227,7 @@ final class Dashboard {
         p.text("Сбросятся таймер, показатели сессии и себестоимость оставшихся покупок.",304,350,22,GRAY);
         p.text("Ордера, портфели и архив сделок в SQLite сохранятся.",304,390,22,GRAY);
         button("Отмена",304,452,185,48,false,()->reset=false);
-        button("Сбросить сессию",508,452,215,48,true,()->{session.reset();go(1);});
+        button("Сбросить сессию",508,452,215,48,true,()->{orders.resetSession();go(1);});
     }
     private void heading(String name){p.bold(name,300,253,32,FG);}
     private void titleLine(String name,String note){heading(name);p.text(note,301,300,20,GRAY);}
