@@ -62,14 +62,16 @@ final class OrderPanel {
         return row.product==null || row.product.isBlank()?row.item:row.product;
     }
     static String amount(Order row){
-        return (row.filled<0?"—":number(row.filled))+" / "+number(row.quantity);
+        String value=row.filled<0?"—":number(row.filled);
+        if(row.needsReview)value=row.filled>0?"≥"+value:"—";
+        return value+" / "+number(row.quantity);
     }
     static String observation(Order row,long now){
         if(row.updated<=0)return "Открой Manage Orders для сверки";
         long elapsed=Math.max(0,now-row.updated)/1000;
         String age=elapsed<60?"только что":elapsed<3600?elapsed/60+" мин назад":
                 elapsed<86400?elapsed/3600+" ч назад":elapsed/86400+" д назад";
-        return (row.source==null || row.source.isBlank()?"Сверка":row.source)+"  ·  "+age;
+        return (row.needsReview?"Нужна сверка":row.source==null || row.source.isBlank()?"Сверка":row.source)+"  ·  "+age;
     }
     static void progress(Paint p,Order row,int x,int y,int w,int h){
         p.box(x,y,w,h,h/2,0x393b4a);
@@ -79,7 +81,7 @@ final class OrderPanel {
         }
     }
     private static String percent(Order row){
-        if(row.filled<0 || row.quantity<=0)return "—";
+        if(row.needsReview || row.filled<0 || row.quantity<=0)return "—";
         // Even the last unit matters. Never round up a partial fill to 100%.
         int value=(int)(100L*row.filled/row.quantity);
         return value==0 && row.filled>0?"<1%":value+"%";
@@ -88,6 +90,7 @@ final class OrderPanel {
     private static String estimate(int minutes){return minutes<=0?"—":minutes+" мин";}
     private static boolean beaten(Order row){return row.outbid&&"ACTIVE".equals(row.state);}
     private static String status(Order row){
+        if(row.needsReview)return "Нужна сверка";
         return switch(row.state){
             case "ACTIVE" -> beaten(row)?"Перебит":"Активен";
             case "FILLED" -> "Заполнен";
@@ -98,6 +101,7 @@ final class OrderPanel {
         };
     }
     private static int tone(Order row){
+        if(row.needsReview)return AMBER;
         if(beaten(row))return RED;
         if("FILLED".equals(row.state))return GREEN;
         if("ACTIVE".equals(row.state))return ACC;
@@ -204,8 +208,8 @@ final class OrderPanel {
         var a=ui.orders.advice(row);
         int left=Math.max(0,row.quantity-row.filled);
         String[] labels={"Моя цена","Лучшая цена",row.buy?"Осталось купить":"Осталось продать",row.buy?"В резерве":"Закупка за штуку"};
-        String[] values={price(row.price),a==null?"—":price(a.best()),row.filled<0?"—":number(left),
-                row.buy?(row.active()&&row.filled>=0&&row.price>0?money(left*row.price):"—"):price(row.cost)};
+        String[] values={price(row.price),a==null?"—":price(a.best()),row.needsReview||row.filled<0?"—":number(left),
+                row.buy?(row.active()&&!row.needsReview&&row.filled>=0&&row.price>0?money(left*row.price):"—"):price(row.cost)};
         for(int i=0;i<labels.length;i++){
             int y=497+39*i;
             p.text(labels[i],301,y,19,GRAY);p.end(values[i],826,y,20,FG);

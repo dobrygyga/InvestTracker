@@ -27,8 +27,6 @@ public final class Session {
     private static final Pattern INSTANT = Pattern.compile(BZ + "(Bought|Sold) " + ITEMS + " for " + COINS + "!");
     private static final Pattern BUY_ORDER = Pattern.compile(BZ + "Buy Order Setup! " + ITEMS + " for " + COINS + "[.!]");
     private static final Pattern SELL_OFFER = Pattern.compile(BZ + "Sell Offer Setup! " + ITEMS + " for " + COINS + "[.!]");
-    private static final Pattern CLAIM_BUY = Pattern.compile(BZ + "Claimed " + ITEMS + " worth " + COINS
-        + " bought for " + AMOUNT + "(?: coins?)? each!");
     private static final Pattern CLAIM_SELL = Pattern.compile(BZ + "Claimed " + COINS + " from selling " + ITEMS
         + " at " + AMOUNT + "(?: coins?)? each!");
     private static final Pattern FLIP = Pattern.compile(BZ + "Order Flipped! " + ITEMS
@@ -155,11 +153,14 @@ public final class Session {
             record(false, false, match.group(3), quantity(match.group(2)), coins(match.group(1)), nowMillis);
             return;
         }
-        match = CLAIM_BUY.matcher(text);
-        if (match.matches()) {
-            String item = match.group(2);
-            int count = quantity(match.group(1));
-            if (record(false, true, item, count, coins(match.group(3)), nowMillis)) {
+        if (text.startsWith("[Bazaar] Claimed ")) {
+            var claim = OrderParser.message(text);
+            if (claim == null || claim.kind() != OrderParser.Kind.CLAIM || !claim.buy()) return;
+            double cost = claim.purchaseCost();
+            if (cost < 0) return;
+            String item = claim.item();
+            int count = claim.quantity();
+            if (record(false, true, item, count, cost, nowMillis)) {
                 Pending order = orders.get(item);
                 if (order != null && order != AMBIGUOUS) {
                     long claimed = (long) count + order.claimed;

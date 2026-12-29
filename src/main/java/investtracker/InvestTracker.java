@@ -66,7 +66,8 @@ public final class InvestTracker implements ClientModInitializer {
                 if(now>=pollAt){
                     pollAt=now+500;
                     orders.detect(OrderScanner.profile(mc),false);
-                    if(mc.gui.screen() instanceof ContainerScreen)orders.scan(OrderScanner.scan(mc),now);
+                    if(mc.gui.screen() instanceof ContainerScreen)
+                        orders.scan(OrderScanner.scan(mc,()->orders.conflict(now)),now);
                     if(orders.watching()){
                         market.tick(false,settings,now);
                         orders.monitor(now);

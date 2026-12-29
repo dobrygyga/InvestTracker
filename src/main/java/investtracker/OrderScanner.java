@@ -27,7 +27,7 @@ final class OrderScanner {
     }
 
     /** Include duplicate orders as separate slots. Missing rows never indicate cancellation. */
-    static List<OrderParser.Event> scan(Minecraft mc){
+    static List<OrderParser.Event> scan(Minecraft mc,Runnable conflict){
         if(!(mc.gui.screen() instanceof ContainerScreen screen) || mc.player==null ||
                 mc.player.containerMenu!=screen.getMenu())return List.of();
         var connection=mc.getConnection();
@@ -43,7 +43,7 @@ final class OrderScanner {
             var lore=stack.get(DataComponents.LORE);
             if(lore==null || lore.lines().isEmpty())continue;
             var event=OrderParser.row(title,stack.getHoverName().getString(),
-                    lore.lines().stream().map(Component::getString).toList(),i,player);
+                    lore.lines().stream().map(Component::getString).toList(),i,player,conflict);
             if(event!=null)rows.add(event);
         }
         return List.copyOf(rows);

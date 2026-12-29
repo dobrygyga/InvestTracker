@@ -15,7 +15,8 @@ final class OrderTracker implements AutoCloseable {
     private record MenuClaim(int quantity,long time){}
     static final class Order {
         String id=UUID.randomUUID().toString(),item="",product="",portfolio="",planId="",source="",state="ACTIVE";
-        boolean buy,exact;
+        boolean buy,exact,needsReview;
+        OrderParser.Numbers reading;
         transient boolean outbid,continuous;
         int quantity,filled=-1,claimed,claimedMinimum;
         private transient Deque<MenuClaim> pendingClaims;
@@ -65,7 +66,8 @@ final class OrderTracker implements AutoCloseable {
             if(claimed==quantity)state="CLAIMED";
         }
     }
-    record Event(long time,String text){}
+    record Event(long time,String text,String source,OrderParser.Numbers numbers,
+                 OrderParser.Precision moneyPrecision){}
     private record Journal(String order,Event event){}
     record Advice(double best,double suggested,double sell,double keep,double replace,double cancel,
                   int minutes,int faster,double opportunity,String recommendation){}
@@ -101,7 +103,7 @@ final class OrderTracker implements AutoCloseable {
     List<Event> events(String id){return history.getOrDefault(id,List.of());}
     int slots(){return (int)rows.stream().filter(Order::active).count();}
     boolean watching(){return rows.stream().anyMatch(o->o.state.equals("ACTIVE"));}
-    Advice advice(Order o){return o.state.equals("ACTIVE")?advice.get(o.id):null;}
+    Advice advice(Order o){return !o.needsReview&&o.state.equals("ACTIVE")?advice.get(o.id):null;}
     private String account="";
     private boolean manual;
     void connect(String uuid){
@@ -192,7 +194,11 @@ final class OrderTracker implements AutoCloseable {
     @Override public void close(){if(store!=null)store.close();}
 
     private void log(Order o,long now,String text){
-        var entry=new Journal(o.id,new Event(now,text));
+        log(o,now,text,null);
+    }
+    private void log(Order o,long now,String text,OrderParser.Event input){
+        var entry=new Journal(o.id,new Event(now,text,input==null?null:o.source,
+                input==null?null:input.numbers(),input==null?null:input.moneyPrecision()));
         history.computeIfAbsent(o.id,k->new ArrayList<>()).addFirst(entry.event);
         write(List.of(row("orders",o.id,o.updated,o),row("events",UUID.randomUUID().toString(),now,entry)));
     }
@@ -228,10 +234,26 @@ final class OrderTracker implements AutoCloseable {
         rows.addFirst(o);return o;
     }
 
+    void conflict(long now){
+        alerts.send(Alerts.Kind.SYNC,null,"Данные расходятся • проверь Manage Orders",now);
+    }
+    private void conflict(Order o,long now){
+        if(!o.needsReview){
+            o.needsReview=true;
+            o.outbid=false;
+            advice.remove(o.id);
+            put("orders",o.id,o.updated,o);
+        }
+        alerts.send(Alerts.Kind.SYNC,o,"Прогресс расходится • проверь "+o.item,now);
+    }
     void message(String text,long now){
         var e=OrderParser.message(text);
         if(e==null)return;
-        Long previous=recent.put(e,now);
+        if(e.moneyPrecision()==OrderParser.Precision.CONFLICT){
+            conflict(now);
+            return;
+        }
+        Long previous=recent.put(e.withoutFormatting(),now);
         if(previous!=null&&now>=previous&&now-previous<100)return;
         if(recent.size()>128)recent.pollFirstEntry();
         if(e.kind()==SETUP){
@@ -240,12 +262,12 @@ final class OrderTracker implements AutoCloseable {
                         v.source.equals("Flip Order")&&now-v.started<2500).toList();
                 if(pending.size()==1){
                     Order sale=pending.getFirst();sale.price=e.price();
-                    confirmed(sale,now,"Чат","Цена продажи подтверждена");
+                    confirmed(sale,now,"Чат","Цена продажи подтверждена",e);
                     return;
                 }
             }
             Order o=create(e,now);o.filled=0;
-            confirmed(o,now,"Чат","Заявка размещена");
+            confirmed(o,now,"Чат","Заявка размещена",e);
             return;
         }
         var possible=new ArrayList<Order>();
@@ -279,11 +301,11 @@ final class OrderTracker implements AutoCloseable {
             case FILLED -> {
                 if(o.state.equals("FILLED"))return;
                 o.exact=o.continuous&&o.started>0&&now>o.started;
-                o.filled=o.quantity;confirmed(o,now,"Чат","Заявка заполнена");
+                o.filled=o.quantity;confirmed(o,now,"Чат","Заявка заполнена",e);
             }
             case CLAIM -> {
                 o.receiveClaim(e.quantity(),now);
-                confirmed(o,now,"Получение","Получено ×"+number(e.quantity()));
+                confirmed(o,now,"Получение","Получено ×"+number(e.quantity()),e);
                 if(o.state.equals("CLAIMED"))alerts.send(Alerts.Kind.SLOT,o,o.item,now);
             }
             case FLIP -> {
@@ -293,14 +315,14 @@ final class OrderTracker implements AutoCloseable {
                 }
                 if(o.price>0)session.prepareFlip(o.item,o.quantity,o.price);
                 o.state="FLIPPED";o.filled=o.claimed=o.quantity;
-                confirmed(o,now,"Чат","Перевод в Sell Offer");
+                confirmed(o,now,"Чат","Перевод в Sell Offer",e);
                 var offer=new OrderParser.Event(SETUP,false,o.item,o.quantity,0,0,-1,-1,-1);
                 var sale=create(offer,now);sale.cost=o.price;sale.filled=0;
                 sale.planId=o.planId;sale.portfolio=o.portfolio;sale.product=o.product;
-                confirmed(sale,now,"Flip Order","Продажа • сверь цену");
+                confirmed(sale,now,"Flip Order","Продажа • сверь цену",offer);
             }
             case CANCEL -> {
-                o.state="CANCELLED";confirmed(o,now,"Чат","Остаток отменён");
+                o.state="CANCELLED";confirmed(o,now,"Чат","Остаток отменён",e);
                 alerts.send(Alerts.Kind.SLOT,o,o.item,now);
             }
             default -> {}
@@ -334,32 +356,54 @@ final class OrderTracker implements AutoCloseable {
                 o=matched.isEmpty()?candidates.getFirst():matched.getFirst();
             }
             used.add(o);
-            if(e.filled()>=0&&e.filled()<o.filled)continue;
             int count=e.filled();
-            if(count<0&&e.claimable()>=0&&o.continuous&&o.claimed>=0)count=o.claimed+e.claimable();
-            if(count>o.quantity||count>=0&&count<Math.max(o.filled,o.knownClaims()))continue;
-            if(count<0&&o.filled>0)continue;
+            boolean incomplete=e.fillPrecision()!=OrderParser.Precision.EXACT;
+            if(e.claimed()>=0 && e.claimed()<o.knownClaims() ||
+                    !incomplete && (count>o.quantity || count<Math.max(o.filled,o.knownClaims()))){
+                conflict(o,now);
+                continue;
+            }
+            if(incomplete){
+                int lower=Math.max(o.knownClaims(),e.minimum());
+                if(e.claimable()>=0){
+                    if(o.knownClaims()>o.quantity-e.claimable()){conflict(o,now);continue;}
+                    lower=Math.max(lower,o.knownClaims()+e.claimable());
+                }
+                // A single zero (claimed OR available) proves no positive minimum.
+                count=Math.max(o.filled,lower>0?lower:-1);
+                if(!e.allowsMinimum(count)){conflict(o,now);continue;}
+            }
+            boolean review=incomplete && count<o.quantity;
             boolean unchanged=o.updated!=0 && o.source.equals("Manage Orders")&&
+                    (!o.needsReview||review) &&
                     o.filled==count && (e.claimed()<0||e.claimed()<=o.claimed) &&
                     o.price==e.price() && !o.state.equals("UNKNOWN");
             if(unchanged){
-                if(now-o.updated>=30000){o.updated=now;put("orders",o.id,now,o);}
+                if(o.needsReview!=review || !Objects.equals(o.reading,e.numbers()) || now-o.updated>=30000){
+                    o.updated=now;o.reading=e.numbers();o.needsReview=review;
+                    if(review){o.outbid=false;advice.remove(o.id);}
+                    refresh=true;
+                    put("orders",o.id,now,o);
+                }
                 continue;
             }
             o.price=e.price();
             if(e.claimed()>=o.claimedMinimum)o.observeClaims(e.claimed(),now);
-            else if(count==0)o.claimed=0;
+            else if(!incomplete && count==0)o.claimed=0;
             int before=o.filled;
-            o.filled=count;
-            String progress=count<0?"Сверка • объём округлён":"Заполнено "+number(count)+" из "+number(o.quantity);
-            confirmed(o,now,"Manage Orders",progress);
-            if(count>Math.max(0,before)&&count<o.quantity)
+            o.filled=count;o.needsReview=review;
+            String progress=review?(e.approximate()>=0?"Сверка • объём округлён":"Сверка • неполные данные")
+                    :"Заполнено "+number(count)+" из "+number(o.quantity);
+            confirmed(o,now,"Manage Orders",progress,e);
+            if(!review&&count>Math.max(0,before)&&count<o.quantity)
                 alerts.send(Alerts.Kind.PARTIAL,o,o.item+" • "+number(count)+" / "+number(o.quantity),now);
         }
     }
 
-    private void confirmed(Order o,long now,String source,String text){
-        o.updated=now;o.source=source;
+    private void confirmed(Order o,long now,String source,String text,OrderParser.Event input){
+        o.updated=now;o.source=source;o.reading=input.numbers();
+        if(o.filled==o.quantity||!o.open())o.needsReview=false;
+        if(o.needsReview)o.outbid=false;
         boolean full=o.filled==o.quantity && o.completed==0;
         if(full)o.completed=now;
         if(o.open())o.state=o.filled==o.quantity?"FILLED":"ACTIVE";
@@ -373,7 +417,7 @@ final class OrderTracker implements AutoCloseable {
             if(o.buy)sync(o,now);
             else if(full)checkSold(o,now);
         }
-        log(o,now,text);
+        log(o,now,text,input);
         advice.remove(o.id);refresh=true;
         if(full)alerts.send(Alerts.Kind.FILLED,o,o.item+" × "+number(o.quantity),now);
     }
@@ -454,7 +498,7 @@ final class OrderTracker implements AutoCloseable {
                 long total=r.archivedBought,booked=total;double paid=r.archivedCost;boolean uncertain=false;
                 for(var v:rows)if(v.buy&&v.planId.equals(plan.id)&&v.product.equals(o.product)){
                     booked+=v.state.equals("CANCELLED")?Math.max(0,v.filled):v.quantity;
-                    if(v.filled<0||v.price<=0){uncertain=true;continue;}
+                    if(v.needsReview||v.filled<0||v.price<=0){uncertain=true;continue;}
                     total+=v.filled;paid+=v.filled*v.price;
                 }
                 r.booked=(int)Math.min(booked,r.flip().quantity());
@@ -486,7 +530,7 @@ final class OrderTracker implements AutoCloseable {
         lastPage=page;
         List<Bazaar.Flip> alternatives=page!=null&&page.updated()==time&&page.options().tax()==lastTax?page.flips():List.of();
         for(var o:rows){
-            if(!o.state.equals("ACTIVE"))continue;
+            if(!o.state.equals("ACTIVE")||o.needsReview)continue;
             if(o.product.isEmpty()){
                 o.product=product(o.item);
                 if(o.product.isEmpty())continue;
