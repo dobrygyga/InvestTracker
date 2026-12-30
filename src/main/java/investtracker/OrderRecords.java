@@ -65,6 +65,7 @@ final class OrderRecords {
         final Map<String,List<OrderTracker.Event>> history=new HashMap<>();
         final List<Session.Trade> stock=new ArrayList<>();
         final List<Alerts.Notice> notices=new ArrayList<>();
+        final List<OrderTracker.Unresolved> unresolved=new ArrayList<>();
         Alerts.Options options=new Alerts.Options();
     }
     static Profile profile(ResultSet rs)throws SQLException{
@@ -112,6 +113,19 @@ final class OrderRecords {
                     }
                     continue;
                 }
+                if(type.equals("reconciliation")){
+                    require(id.equals("observations"));
+                    for(var value:data.getAsJsonArray()){
+                        var observation=read(value,OrderTracker.Unresolved.class);
+                        var event=observation.event();
+                        require(observation.time()>=0&&event.kind()!=null&&event.item()!=null
+                                &&event.quantity()>=-1&&event.quantity()<=Bazaar.MAX_QUANTITY);
+                        if(event.kind()==OrderParser.Kind.CLAIM)
+                            require(ClaimLedger.Receipt.of(event,observation.time()).valid());
+                        if(result!=null)result.unresolved.add(observation);
+                    }
+                    continue;
+                }
                 var obj=data.getAsJsonObject();
                 switch(type){
                     case "orders" -> {
@@ -121,6 +135,7 @@ final class OrderRecords {
                                 &&o.started>=0&&o.completed>=0&&o.quantity>0&&o.quantity<=Bazaar.MAX_QUANTITY
                                 &&o.filled>=-1&&o.filled<=o.quantity&&o.claimed>=-1&&o.claimedMinimum>=0
                                 &&o.knownClaims()<=Math.max(0,o.filled)
+                                &&o.claims.valid(o.quantity,o.knownClaims())
                                 &&(o.price==-1||o.price>0)&&(o.cost==-1||o.cost>=0)&&o.peak>=0);
                         require(switch(o.state){
                             case "ACTIVE","UNKNOWN","CANCELLED" -> true;

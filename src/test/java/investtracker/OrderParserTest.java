@@ -168,10 +168,10 @@ public final class OrderParserTest {
                 .moneyPrecision()==Precision.APPROXIMATE;
         assert message(line).moneyPrecision()==Precision.APPROXIMATE;
         assert message(line).purchaseCost()==1230;
-        t.message(conflict,200);session.accept(conflict,200);
+        t.receive(conflict,200,.0125);
         assert t.orders().getFirst().filled==0 && session.stock().isEmpty();
         assert t.alerts.notices.stream().anyMatch(n->n.kind==Alerts.Kind.SYNC);
-        t.message(line,400);session.accept(line,400);
+        t.receive(line,400,.0125);
         assert session.unitCost("Coal",100)==12.3;
         t.reload();
         var event=t.events(t.orders().getFirst().id).getFirst();

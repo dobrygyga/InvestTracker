@@ -9,15 +9,12 @@ import static investtracker.Paint.*;
 
 /** Client-thread ledger. Market snapshots affect advice only, never a personal fill. */
 final class OrderTracker implements AutoCloseable {
-    // A menu refresh may beat the corresponding system message. Match only
-    // newly observed quantities on the same order, once, within this session.
-    private static final long CLAIM_REORDER_MS=5_000;
-    private record MenuClaim(int quantity,long time){}
+
     static final class Order implements Cloneable {
         Order copy(){
             try{
                 Order copy=(Order)super.clone();
-                if(pendingClaims!=null)copy.pendingClaims=new ArrayDeque<>(pendingClaims);
+                copy.claims=claims.copy();
                 return copy;
             }catch(CloneNotSupportedException impossible){throw new AssertionError(impossible);}
         }
@@ -27,62 +24,34 @@ final class OrderTracker implements AutoCloseable {
         OrderParser.Numbers reading;
         transient boolean outbid,continuous;
         int quantity,filled=-1,claimed,claimedMinimum;
-        private transient Deque<MenuClaim> pendingClaims;
+        ClaimLedger claims=new ClaimLedger();
+        boolean setupObserved;
         double price=-1,cost=-1,peak;
         long started,updated,completed;
         boolean active(){return state.equals("ACTIVE")||state.equals("FILLED");}
         boolean open(){return active()||state.equals("UNKNOWN");}
         int knownClaims(){return Math.max(claimedMinimum,claimed);}
         void observeClaims(int total,long now){
-            int increase=total-knownClaims();
-            if(increase>0){
-                if(pendingClaims==null)pendingClaims=new ArrayDeque<>();
-                expireClaims(now);
-                pendingClaims.add(new MenuClaim(increase,now));
-            }
+            claims.observe(knownClaims(),total,now);
             if(total>=0)claimed=Math.max(total,knownClaims());
         }
-        private void expireClaims(long now){
-            pendingClaims.removeIf(c->now<c.time()||now-c.time()>CLAIM_REORDER_MS);
-        }
-        // A single refresh can already include several transfers. Acknowledge
-        // whole chat events against the unacknowledged part of that total.
-        boolean menuCovers(int amount,long now){
-            if(pendingClaims==null)return false;
-            expireClaims(now);
-            for(var c:pendingClaims){
-                amount-=c.quantity();
-                if(amount<=0)return true;
-            }
-            return false;
-        }
-        void receiveClaim(int amount,long now){
-            // Session.accept still accounts for the actual transfer, even when
-            // the cumulative menu count already includes it.
-            if(menuCovers(amount,now)){
-                while(amount>0){
-                    MenuClaim first=pendingClaims.removeFirst();
-                    int used=Math.min(amount,first.quantity());
-                    if(used<first.quantity())
-                        pendingClaims.addFirst(new MenuClaim(first.quantity()-used,first.time()));
-                    amount-=used;
-                }
-            }
-            claimedMinimum=knownClaims()+amount;
+        void acknowledge(int delta){
+            claimedMinimum=knownClaims()+delta;
             if(claimed>=0||claimedMinimum==quantity)claimed=claimedMinimum;
             filled=Math.max(filled,claimedMinimum);
-            if(claimed==quantity)state="CLAIMED";
+            if(knownClaims()==quantity)state="CLAIMED";
         }
     }
     record Event(long time,String text,String source,OrderParser.Numbers numbers,
                  OrderParser.Precision moneyPrecision){}
     record Journal(String order,Event event){}
+    record Unresolved(OrderParser.Event event,long time,boolean beforeOrder,String cancelTarget){}
+    private final List<Unresolved> unresolved=new ArrayList<>();
     record Advice(double best,double suggested,double sell,double keep,double replace,double cancel,
                   int minutes,int faster,double opportunity,String recommendation){}
     static final Gson JSON=new Gson();
     private final List<Order> rows=new ArrayList<>();
     private final Map<String,List<Event>> history=new HashMap<>();
-    private final LinkedHashMap<OrderParser.Event,Long> recent=new LinkedHashMap<>();
     private final Settings settings;
     private final Session session;
     private final Market market;
@@ -148,7 +117,7 @@ final class OrderTracker implements AutoCloseable {
         rows.clear();
         for(Order o:from.rows)rows.add(o.copy());
         history.clear();history.putAll(from.history);
-        recent.clear();recent.putAll(from.recent);
+        unresolved.clear();unresolved.addAll(from.unresolved);
         names=from.names;catalog=from.catalog;productsCount=from.productsCount;
         advice.clear();advice.putAll(from.advice);
         lastMarket=from.lastMarket;lastTax=from.lastTax;lastPage=from.lastPage;refresh=from.refresh;
@@ -306,7 +275,7 @@ final class OrderTracker implements AutoCloseable {
         loaded=null;
         session.onReset=null;session.onTrade=null;session.reset();
         runId=UUID.randomUUID().toString();
-        rows.clear();history.clear();advice.clear();recent.clear();lastMarket=0;alerts.reset();
+        rows.clear();history.clear();unresolved.clear();advice.clear();lastMarket=0;alerts.reset();
         settings.afk.install(null,profile,false,null);
         onProfileChange.run();
     }
@@ -340,7 +309,7 @@ final class OrderTracker implements AutoCloseable {
         Session inventory=new Session();
         inventory.restoreStock(data.stock);
         for(Order o:data.orders){
-            if(o.state.equals("ACTIVE"))o.state="UNKNOWN";
+            if(o.active())o.state="UNKNOWN";
         }
         if(!current(request))return;
         settings.afk.install(store,profile,!account.isEmpty(),data.plans);
@@ -352,6 +321,7 @@ final class OrderTracker implements AutoCloseable {
             }
         }
         rows.addAll(data.orders);history.putAll(data.history);
+        unresolved.addAll(data.unresolved);
         session.install(inventory);alerts.install(data);
         loaded=request;loading=false;
         listen(request);
@@ -392,7 +362,7 @@ final class OrderTracker implements AutoCloseable {
             }
             store.clearHistory(profile,JSON.toJson(settings.afk.saved));
             rows.removeIf(o->!o.open());
-            session.clearHistory();history.clear();alerts.clear();runId=UUID.randomUUID().toString();
+            session.clearHistory();history.clear();unresolved.clear();alerts.clear();runId=UUID.randomUUID().toString();
             refresh=true;
             return true;
         }catch(RuntimeException e){reload();error="Ошибка очистки • проверь резервную копию";return false;}
@@ -440,7 +410,7 @@ final class OrderTracker implements AutoCloseable {
     private Order create(OrderParser.Event e,long now){
         Order o=new Order();
         o.item=e.item();o.quantity=e.quantity();o.price=e.price();o.buy=e.buy();o.product=product(o.item);
-        if(e.kind()==SETUP){o.started=now;o.continuous=true;}
+        if(e.kind()==SETUP){o.started=now;o.continuous=true;o.setupObserved=true;}
         else o.claimed=-1; // scan applies the first cumulative reading below.
         if(!o.buy)o.cost=session.unitCost(o.item,o.quantity);
         rows.addFirst(o);return o;
@@ -498,24 +468,17 @@ final class OrderTracker implements AutoCloseable {
         String detected=OrderParser.profile(text);
         if(!detected.isEmpty()){detect(detected,true);return;}
         var event=OrderParser.message(text);
-        if(queue!=null&&canSubmit()){
-            String trade=Session.tradeLine(text,event);
-            if(event!=null||trade!=null)apply(event,trade,tax,now);
-            return;
-        }
-        if(!observing()){
-            String trade=Session.tradeLine(text,event);
-            if(event!=null||trade!=null)hold(now,event,trade,tax,null);
-            return;
-        }
-        apply(event,text,tax,now);
+        String trade=Session.tradeLine(text,event);
+        if(event==null&&trade==null)return;
+        if(canSubmit()||observing())apply(event,trade,tax,now);
+        else hold(now,event,trade,tax,null);
     }
     private void apply(OrderParser.Event event,String text,double tax,long now){
         if(queue!=null){
             if(!queue.change(w->w.apply(event,text,tax,now)))hold(now,event,text,tax,null);
             return;
         }
-        if(event!=null)process(event,now);
+        if(event!=null){process(event,now);return;}
         if(text!=null&&observing()){
             session.setBazaarTax(tax);
             session.accept(text,now);
@@ -536,34 +499,118 @@ final class OrderTracker implements AutoCloseable {
         alerts.send(Alerts.Kind.SYNC,o,"Прогресс расходится • проверь "+o.item,now);
     }
     void message(String text,long now){
-        if(queue!=null){receive(text,now,settings.tax(market.quad));return;}
-        var e=OrderParser.message(text);
-        if(e==null)return;
-        if(!observing()){hold(now,e,null,0,null);return;}
-        process(e,now);
+        receive(text,now,settings.tax(market.quad));
+    }
+    private static boolean compatible(Order o,OrderParser.Event e){
+        return o.buy==e.buy()&&o.item.equalsIgnoreCase(e.item())&&o.quantity==e.quantity()
+                &&(e.price()<=0||o.price<=0||Math.abs(o.price-e.price())<.001);
+    }
+    private void saveReview(long now){
+        put("reconciliation","observations",now,unresolved);
+    }
+    private boolean remember(OrderParser.Event e,long now){
+        var key=e.withoutFormatting();
+        if(unresolved.stream().anyMatch(u->u.event.withoutFormatting().equals(key)))return false;
+        boolean before=e.kind()==CLAIM&&rows.stream().noneMatch(o->o.buy==e.buy()&&o.item.equalsIgnoreCase(e.item()));
+        String target=null;
+        if(e.kind()==CANCEL){
+            var possible=rows.stream().filter(o->o.open()&&o.buy==e.buy()&&(e.buy()
+                    ?o.price>0&&(o.quantity-Math.max(0,o.filled))*o.price+.001>=e.coins()
+                    :same(o,e)&&o.quantity-Math.max(0,o.filled)>=e.quantity())).toList();
+            if(possible.size()==1)target=possible.getFirst().id;
+        }
+        unresolved.add(new Unresolved(e,now,before,target));
+        saveReview(now);
+        alerts.send(Alerts.Kind.SYNC,null,"Проверь Manage Orders",now);
+        return true;
+    }
+    private void reconcile(long now){
+        // The money was booked when the unlinked receipt arrived. Matching a later
+        // observation can change the order, never book that transfer a second time.
+        for(var u:List.copyOf(unresolved)){
+            var e=u.event;
+            if(e.kind()==CLAIM){
+                var candidates=rows.stream().filter(o->same(o,e)&&
+                        (o.claims.covers(e.quantity())||u.beforeOrder&&o.quantity-o.knownClaims()>=e.quantity())).toList();
+                if(candidates.size()!=1)continue;
+                var o=candidates.getFirst();
+                boolean covered=o.claims.covers(e.quantity());
+                if(!o.claims.accept(ClaimLedger.Receipt.of(e,u.time)))continue;
+                o.acknowledge(covered?0:e.quantity());
+                confirmed(o,now,"Получение","Выдача сверена ×"+number(e.quantity()),e);
+                if(o.state.equals("CLAIMED"))alerts.send(Alerts.Kind.SLOT,o,o.item,now);
+            }else if(e.kind()==CANCEL&&u.cancelTarget!=null){
+                var candidates=rows.stream().filter(o->o.id.equals(u.cancelTarget)&&o.open()&&o.filled>=0
+                        &&o.buy==e.buy()&&(e.buy()?Math.abs(o.price*(o.quantity-o.filled)-e.coins())<.001
+                        :same(o,e)&&o.quantity-o.filled==e.quantity())).toList();
+                if(candidates.size()!=1)continue;
+                var o=candidates.getFirst();
+                if(o.buy)session.cancelBuy();
+                o.state="CANCELLED";
+                confirmed(o,now,"Чат","Отмена сверена",e);
+                alerts.send(Alerts.Kind.SLOT,o,o.item,now);
+            }else continue;
+            unresolved.remove(u);saveReview(now);
+        }
+    }
+    private void setup(OrderParser.Event e,long now){
+        var matches=rows.stream().filter(o->o.open()&&compatible(o,e)).toList();
+        if(matches.size()>1){remember(e,now);return;}
+        if(!matches.isEmpty()){
+            var o=matches.getFirst();
+            if(o.setupObserved||o.started>0&&o.price>0){remember(e,now);return;}
+            // A menu row (or an earlier FILLED) already owns this slot. Delivery
+            // time of the setup message is not evidence of its actual start time.
+            o.setupObserved=true;
+            if(o.price<=0)o.price=e.price();
+            if(o.filled<0)o.filled=0;
+            confirmed(o,now,"Чат","Размещение подтверждено",e);
+            return;
+        }
+        Order o=create(e,now);o.filled=0;
+        session.setup(e);
+        confirmed(o,now,"Чат","Заявка размещена",e);
+    }
+    private void claim(OrderParser.Event e,long now){
+        var receipt=ClaimLedger.Receipt.of(e,now);
+        if(!receipt.valid()){conflict(now);return;}
+        var possible=rows.stream().filter(o->same(o,e)&&
+                (o.claims.covers(e.quantity())||e.quantity()<=o.quantity-o.knownClaims())).toList();
+        if(possible.size()!=1){
+            // An unambiguous transfer may have no unique order. Never attach it
+            // to the first local id just because the amounts happen to fit.
+            boolean posted=rows.stream().anyMatch(o->o.buy==e.buy()&&o.item.equalsIgnoreCase(e.item())
+                    &&(e.price()<0||o.price<0||Math.abs(e.price()-o.price)<.001)
+                    &&o.claims.sizes.contains(e.quantity()));
+            if(posted){conflict(now);return;}
+            if(remember(e,now))session.transfer(e.buy(),e.item(),receipt);
+            return;
+        }
+        var o=possible.getFirst();
+        boolean covered=o.claims.covers(e.quantity());
+        if(!o.claims.accept(receipt)){
+            o.needsReview=true;
+            put("orders",o.id,o.updated,o);
+            alerts.send(Alerts.Kind.SYNC,o,"Сверь суммарную выдачу • "+o.item,now);
+            return;
+        }
+        if(o.price<=0&&e.price()>0)o.price=e.price();
+        o.acknowledge(covered?0:e.quantity());
+        o.needsReview=!o.claims.pending.isEmpty()||covered&&now-o.claims.creditSince>5000;
+        session.transfer(o.buy,o.item,receipt);
+        confirmed(o,now,"Получение","Получено ×"+number(e.quantity()),e);
+        if(o.state.equals("CLAIMED"))alerts.send(Alerts.Kind.SLOT,o,o.item,now);
     }
     private void process(OrderParser.Event e,long now){
         if(e.moneyPrecision()==OrderParser.Precision.CONFLICT){
             conflict(now);
             return;
         }
-        Long previous=recent.put(e.withoutFormatting(),now);
-        if(previous!=null&&now>=previous&&now-previous<100)return;
-        if(recent.size()>128)recent.pollFirstEntry();
-        if(e.kind()==SETUP){
-            if(!e.buy()){
-                var pending=rows.stream().filter(v->same(v,e)&&v.quantity==e.quantity()&&v.price<0&&
-                        v.source.equals("Flip Order")&&now-v.started<2500).toList();
-                if(pending.size()==1){
-                    Order sale=pending.getFirst();sale.price=e.price();
-                    confirmed(sale,now,"Чат","Цена продажи подтверждена",e);
-                    return;
-                }
-            }
-            Order o=create(e,now);o.filled=0;
-            confirmed(o,now,"Чат","Заявка размещена",e);
-            return;
+        if(e.kind()==CLAIM){
+            if(unresolved.stream().noneMatch(u->u.event.withoutFormatting().equals(e.withoutFormatting())))claim(e,now);
+            reconcile(now);return;
         }
+        if(e.kind()==SETUP){setup(e,now);reconcile(now);return;}
         var possible=new ArrayList<Order>();
         for(Order o:rows){
             if(!o.open()||o.buy!=e.buy())continue;
@@ -574,18 +621,15 @@ final class OrderTracker implements AutoCloseable {
                 continue;
             }
             if(!same(o,e))continue;
-            if(e.kind()==CLAIM && (e.quantity()<=o.quantity-o.knownClaims() || o.menuCovers(e.quantity(),now)) ||
-                    e.kind()==CANCEL && o.filled>=0 && e.quantity()==o.quantity-o.filled ||
+            if(e.kind()==CANCEL && o.filled>=0 && e.quantity()==o.quantity-o.filled ||
                     (e.kind()==FILLED||e.kind()==FLIP) && e.quantity()==o.quantity)possible.add(o);
         }
         if(possible.size()!=1){
             if(possible.isEmpty()&&e.kind()==FILLED){
-                boolean duplicate=rows.stream().anyMatch(o->o.item.equals(e.item())&&o.buy==e.buy()&&
-                        o.quantity==e.quantity()&&o.completed>0&&now-o.completed<2000);
-                if(!duplicate)possible.add(create(e,now));
-                else return;
+                if(rows.stream().anyMatch(o->!o.open()&&compatible(o,e))){remember(e,now);return;}
+                possible.add(create(e,now));
             }else{
-                alerts.send(Alerts.Kind.SYNC,null,"Проверь Manage Orders",now);
+                remember(e,now);
                 return;
             }
         }
@@ -594,13 +638,8 @@ final class OrderTracker implements AutoCloseable {
         switch(e.kind()){
             case FILLED -> {
                 if(o.state.equals("FILLED"))return;
-                o.exact=o.continuous&&o.started>0&&now>o.started;
+                if(o.completed==0)o.exact=o.continuous&&o.started>0&&now>o.started;
                 o.filled=o.quantity;confirmed(o,now,"Чат","Заявка заполнена",e);
-            }
-            case CLAIM -> {
-                o.receiveClaim(e.quantity(),now);
-                confirmed(o,now,"Получение","Получено ×"+number(e.quantity()),e);
-                if(o.state.equals("CLAIMED"))alerts.send(Alerts.Kind.SLOT,o,o.item,now);
             }
             case FLIP -> {
                 if(o.claimed>0||o.claimedMinimum>0){
@@ -608,6 +647,7 @@ final class OrderTracker implements AutoCloseable {
                     return;
                 }
                 if(o.price>0)session.prepareFlip(o.item,o.quantity,o.price);
+                session.flipped(o.item,o.quantity,now);
                 o.state="FLIPPED";o.filled=o.claimed=o.quantity;
                 confirmed(o,now,"Чат","Перевод в Sell Offer",e);
                 var offer=new OrderParser.Event(SETUP,false,o.item,o.quantity,0,0,-1,-1,-1);
@@ -616,6 +656,7 @@ final class OrderTracker implements AutoCloseable {
                 confirmed(sale,now,"Flip Order","Продажа • сверь цену",offer);
             }
             case CANCEL -> {
+                if(o.buy)session.cancelBuy();
                 o.state="CANCELLED";confirmed(o,now,"Чат","Остаток отменён",e);
                 alerts.send(Alerts.Kind.SLOT,o,o.item,now);
             }
@@ -632,28 +673,38 @@ final class OrderTracker implements AutoCloseable {
             return;
         }
         if(!observing()){hold(now,null,null,0,List.copyOf(observations));return;}
-        // First reserve exact matches. A changed duplicate in the first slot
-        // must not take the unchanged order that is still visible further down.
+        // Only a unique match can inherit changed progress. Two identical
+        // observations prove multiplicity but not the identities of the rows.
         var ordered=new ArrayList<>(observations);
         ordered.sort(Comparator.comparing(e->rows.stream().noneMatch(o->same(o,e)&&
                 o.quantity==e.quantity()&&o.filled==e.filled()&&(e.claimed()<0||o.claimed==e.claimed()))));
         Set<Order> used=new HashSet<>();
+        Set<Integer> slots=new HashSet<>();
         for(var e:ordered){
             if(e.kind()!=SNAPSHOT||e.quantity()<=0)continue;
+            if(e.slot()>=0&&!slots.add(e.slot()))continue;
             var candidates=rows.stream().filter(o->!used.contains(o)&&same(o,e)&&o.quantity==e.quantity()).toList();
             Order o;
             if(candidates.isEmpty()){
-                // Ignore stale inventory updates immediately following a claim or cancellation.
-                if(rows.stream().anyMatch(r->!r.open()&&r.buy==e.buy()&&r.item.equals(e.item())&&
-                        r.quantity==e.quantity()&&now-r.updated<2500))continue;
+                if(rows.stream().anyMatch(r->!r.open()&&compatible(r,e))){remember(e,now);continue;}
                 o=create(e,now);
             }else{
-                var matched=candidates.stream().filter(v->v.filled==e.filled()).toList();
-                if(candidates.size()>1&&matched.isEmpty()){
-                    alerts.send(Alerts.Kind.SYNC,null,"Несколько одинаковых заявок • "+e.item(),now);
-                    continue;
+                var matched=candidates.stream().filter(v->v.filled==e.filled()
+                        &&(e.claimed()<0||v.claimed==e.claimed())).toList();
+                if(candidates.size()==1)o=candidates.getFirst();
+                else if(matched.size()==1)o=matched.getFirst();
+                else{
+                    var eligible=candidates.stream().filter(v->(e.claimed()<0||v.knownClaims()<=e.claimed())
+                            &&(e.filled()<0||v.filled<=e.filled())).toList();
+                    if(eligible.size()==1)o=eligible.getFirst();
+                    else{
+                        long identical=observations.stream().filter(v->v.buy()==e.buy()&&v.quantity()==e.quantity()
+                                &&v.item().equals(e.item())&&v.price()==e.price()&&v.filled()==e.filled()
+                                &&v.claimed()==e.claimed()).map(OrderParser.Event::slot).distinct().count();
+                        if(matched.size()==candidates.size()&&identical>=matched.size())o=matched.getFirst();
+                        else{remember(e,now);continue;}
+                    }
                 }
-                o=matched.isEmpty()?candidates.getFirst():matched.getFirst();
             }
             used.add(o);
             int count=e.filled();
@@ -673,7 +724,7 @@ final class OrderTracker implements AutoCloseable {
                 count=Math.max(o.filled,lower>0?lower:-1);
                 if(!e.allowsMinimum(count)){conflict(o,now);continue;}
             }
-            boolean review=incomplete && count<o.quantity;
+            boolean review=incomplete && count<o.quantity||!o.claims.pending.isEmpty();
             boolean unchanged=o.updated!=0 && o.source.equals("Manage Orders")&&
                     (!o.needsReview||review) &&
                     o.filled==count && (e.claimed()<0||e.claimed()<=o.claimed) &&
@@ -690,19 +741,27 @@ final class OrderTracker implements AutoCloseable {
             o.price=e.price();
             if(e.claimed()>=o.claimedMinimum)o.observeClaims(e.claimed(),now);
             else if(!incomplete && count==0)o.claimed=0;
+            var extra=o.claims.resolve();
+            if(extra!=null){
+                session.transfer(o.buy,o.item,extra);
+                o.acknowledge(0);
+                review=incomplete&&count<o.quantity||!o.claims.pending.isEmpty();
+            }
             int before=o.filled;
             o.filled=count;o.needsReview=review;
             String progress=review?(e.approximate()>=0?"Сверка • объём округлён":"Сверка • неполные данные")
                     :"Заполнено "+number(count)+" из "+number(o.quantity);
             confirmed(o,now,"Manage Orders",progress,e);
+            if(extra!=null&&o.state.equals("CLAIMED"))alerts.send(Alerts.Kind.SLOT,o,o.item,now);
             if(!review&&count>Math.max(0,before)&&count<o.quantity)
                 alerts.send(Alerts.Kind.PARTIAL,o,o.item+" • "+number(count)+" / "+number(o.quantity),now);
         }
+        reconcile(now);
     }
 
     private void confirmed(Order o,long now,String source,String text,OrderParser.Event input){
         o.updated=now;o.source=source;o.reading=input.numbers();
-        if(o.filled==o.quantity||!o.open())o.needsReview=false;
+        if((o.filled==o.quantity||!o.open())&&o.claims.pending.isEmpty())o.needsReview=false;
         if(o.needsReview)o.outbid=false;
         boolean full=o.filled==o.quantity && o.completed==0;
         if(full)o.completed=now;

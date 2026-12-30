@@ -158,13 +158,40 @@ public final class Session {
     }
 
     static String tradeLine(String message,OrderParser.Event event){
+        if(event!=null)return null;
         if(message==null||message.length()>1024)return null;
         String text=WHITESPACE.matcher(COLORS.matcher(message).replaceAll("").replace('\u00a0',' ')).replaceAll(" ").strip();
-        if(event!=null||INSTANT.matcher(text).matches()||CLAIM_SELL.matcher(text).matches()
+        if(INSTANT.matcher(text).matches()
                 ||BIN.matcher(text).matches()||COLLECT.matcher(text).matches())return text;
         return null;
     }
 
+    synchronized void transfer(boolean buy,String item,ClaimLedger.Receipt receipt){
+        if(!record(false,buy,item,receipt.quantity(),receipt.amount(),receipt.time()))
+            throw new IllegalStateException("Unusable Bazaar transfer");
+        if(!buy)return;
+        Pending order=orders.get(item);
+        if(order==null||order==AMBIGUOUS)return;
+        long total=(long)order.claimed+receipt.quantity();
+        if(total>=order.quantity)orders.remove(item);
+        else orders.put(item,new Pending(order.quantity,order.cost,(int)total));
+        if(total<=order.quantity){bazaar.done=(int)total;bazaar.total=order.quantity;}
+    }
+    synchronized void setup(OrderParser.Event e){
+        if(e.buy()){
+            if(validAmount(e.coins())&&(orders.size()<64||orders.containsKey(e.item())))
+                orders.merge(e.item(),new Pending(e.quantity(),e.coins(),0),(a,b)->AMBIGUOUS);
+        }else{
+            var position=bazaar.stock.get(e.item());
+            if(position!=null&&e.quantity()<=position.bought-position.sold)showSale(e.item());
+        }
+    }
+    synchronized void cancelBuy(){orders.clear();}
+    synchronized void flipped(String item,int count,long time){
+        Pending order=orders.remove(item);
+        if(order!=null&&order.claimed==0&&order.quantity==count
+                &&record(false,true,item,count,order.cost,time))showSale(item);
+    }
     /** Unknown messages, sell notifications and unclaimed fills carry no cash flow. */
     public synchronized void accept(String message, long nowMillis) {
         if (message == null || message.length() > 1024 || nowMillis < 0) return;

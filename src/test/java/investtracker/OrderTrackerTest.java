@@ -86,16 +86,20 @@ public final class OrderTrackerTest {
                 "Filled: 200/1k (20%)","Price per unit: 4 coins","Claimed: 200x"),1,"Alex");
         String claim="[Bazaar] Claimed 200x Coal worth 800 coins bought for 4 each!";
         if(menuFirst)t.scan(List.of(snapshot),NOW+200);
-        t.message(claim,NOW+300);session.accept(claim,NOW+300);
+        t.receive(claim,NOW+300,.0125);
         t.scan(List.of(snapshot),NOW+500);
         assert o.filled==200 && o.claimed==200 && o.claimedMinimum==200;
         assert portfolio.rows.getFirst().filled==200 && o.active() && t.slots()==1;
         assert t.store.count(t.profile,"transactions")==1 && session.unitCost("Coal",200)==4;
         assert session.unitCost("Coal",201)<0 && session.snapshot(false,NOW+500).profit()==0;
         assert t.alerts.notices.stream().noneMatch(n->n.kind==FILLED||n.kind==READY||n.kind==SLOT);
-        // Another real transfer of the same size must still count, even without a fresh menu.
-        t.message(claim,NOW+700);session.accept(claim,NOW+700);
+        // A repeated receipt alone cannot prove that another transfer happened.
+        t.receive(claim,NOW+700,.0125);
         t.scan(List.of(snapshot),NOW+800);
+        assert o.filled==200&&o.claimed==200&&o.needsReview&&session.unitCost("Coal",201)<0;
+        assert t.store.count(t.profile,"transactions")==1;
+        var total=new OrderParser.Event(OrderParser.Kind.SNAPSHOT,true,"Coal",1000,400,400,4,-1,1);
+        t.scan(List.of(total),NOW+900);
         assert o.filled==400 && o.claimed==400 && portfolio.rows.getFirst().filled==400;
         t.reload();
         var stored=t.orders().getFirst();
@@ -128,6 +132,8 @@ public final class OrderTrackerTest {
         assert o.filled==500 && o.claimed==500 && o.active() && t.alerts.notices.isEmpty();
         t.scan(List.of(half),NOW+700);
         t.message(claim,NOW+800);
+        assert o.claimed==500&&o.needsReview&&t.slots()==1;
+        t.scan(List.of(new OrderParser.Event(OrderParser.Kind.SNAPSHOT,true,"Coal",1000,1000,1000,4,-1,1)),NOW+900);
         assert o.state.equals("CLAIMED") && o.claimed==1000;
 
         t.detect("papaya",true);
@@ -135,7 +141,7 @@ public final class OrderTrackerTest {
         t.scan(List.of(half),NOW+100);
         t.scan(List.of(half),NOW+9900);
         t.message(claim,NOW+10000);
-        assert t.orders().getFirst().claimed==1000; // repeated polls do not extend matching
+        assert t.orders().getFirst().claimed==500&&t.orders().getFirst().needsReview;
     }
 
     private static void combinedClaims(OrderTracker t,Settings settings,Session session){
@@ -151,7 +157,7 @@ public final class OrderTrackerTest {
         for(int n:new int[]{200,300}){
             long at=NOW+3L*n;
             String claim="[Bazaar] Claimed "+n+"x Coal worth "+(4*n)+" coins bought for 4 each!";
-            t.message(claim,at);session.accept(claim,at);
+            t.receive(claim,at,.0125);
             t.scan(List.of(half),at+50);
             assert o.claimed==500 && o.filled==500 && o.state.equals("ACTIVE");
             assert t.slots()==1 && portfolio.rows.getFirst().filled==500;
@@ -172,6 +178,9 @@ public final class OrderTrackerTest {
         var one=plan("Первый");
         assert settings.afk.save(one) && settings.afk.save(plan("Второй"));
         t.message(BUY,NOW);t.message(BUY,NOW+1000);
+        assert t.slots()==1;
+        t.scan(List.of(new OrderParser.Event(OrderParser.Kind.SNAPSHOT,true,"Coal",1000,0,0,4,-1,10),
+                new OrderParser.Event(OrderParser.Kind.SNAPSHOT,true,"Coal",1000,0,0,4,-1,11)),NOW+1500);
         assert t.slots()==2 && t.orders().stream().allMatch(o->o.planId.isEmpty());
         t.message(FULL,NOW+2000);
         t.message(CLAIM,NOW+3000);
@@ -186,7 +195,7 @@ public final class OrderTrackerTest {
         assert t.slots()==2 && t.orders().stream().allMatch(o->o.started==0 && o.filled==400);
         var updated=new OrderParser.Event(OrderParser.Kind.SNAPSHOT,true,"Coal",1000,550,100,4,-1,11);
         t.scan(List.of(updated,partial(10)),NOW+2000);
-        assert t.slots()==2 && t.orders().stream().mapToInt(o->o.filled).sum()==950;
+        assert t.slots()==2 && t.orders().stream().allMatch(o->o.filled==400);
         t.connect("steve");t.detect("apple",true);
         assert t.profile.equals("steve:apple") && t.orders().isEmpty() && settings.afk.saved.isEmpty();
         t.message(BUY,NOW);
@@ -204,7 +213,7 @@ public final class OrderTrackerTest {
             t.message("[Bazaar] Buy Order Setup! "+n+"x Coal for "+(4*n)+" coins.",start);
             t.message("[Bazaar] Your Buy Order for "+n+"x Coal was filled!",start+100);
             String claim="[Bazaar] Claimed "+n+"x Coal worth "+(4*n)+" coins bought for 4 each!";
-            t.message(claim,start+500);session.accept(claim,start+500);
+            t.receive(claim,start+500,.0125);
             if(i==0){
                 assert p.unplaced()==2800;
                 assert t.clearHistory();
@@ -221,12 +230,14 @@ public final class OrderTrackerTest {
     }
     private static void inventory(OrderTracker t,Session session){
         t.connect("alex");t.detect("apple",true);
+        assert session.unitCost("Coal",900)==4;
+        session.reset();
         assert session.record(false,true,"Coal",600,2400,NOW);
         assert session.record(false,true,"Coal",400,2000,NOW+500);
         assert session.record(true,true,"Coal",1,100,NOW+1000);
         t.message("[Bazaar] Sell Offer Setup! 1,000x Coal for 6,000 coins.",NOW+200000);
         assert t.orders().getFirst().cost==4.4;
-        assert t.store.list(t.profile,"transactions").size()==3;
+        assert t.store.list(t.profile,"transactions").size()==4;
         assert t.error.isEmpty():t.error;
     }
 
@@ -238,7 +249,7 @@ public final class OrderTrackerTest {
         t.message("[Bazaar] Order Flipped! 1,000x Coal for 937.5 coins of total expected profit.",NOW+1000);
         var sell=t.orders().getFirst();
         assert buy.state.equals("FLIPPED") && t.slots()==1 && !sell.buy && sell.cost==4;
-        assert sell.price<0 && t.store.list(t.profile,"transactions").isEmpty();
+        assert sell.price<0 && t.store.list(t.profile,"transactions").size()==1;
         assert session.snapshot(false,NOW+1000).profit()==0;
         var offer=OrderParser.row("Your Bazaar Orders","SELL Coal",
                 List.of("Offer amount: 1,000x","Price per unit: 5 coins","Filled: 250/1k (25%)"),2,"Alex");
@@ -259,7 +270,7 @@ public final class OrderTrackerTest {
         assert !t.alerts.options.smart && !t.alerts.notices.isEmpty() && t.alerts.notices.stream().allMatch(n->n.read);
         assert settings.afk.saved.getFirst().rows.getFirst().filled==1000;
         assert session.unitCost("Coal",1000)==4.4 && session.holdings(true).getFirst().cost()==100;
-        assert t.store.list(t.profile,"transactions").size()==3;
+        assert t.store.list(t.profile,"transactions").size()==4;
         t.message("[Bazaar] Your Sell Offer for 1,000x Coal was filled!",NOW+300000);
         var sell=t.orders().getFirst();
         assert !sell.exact && sell.state.equals("FILLED") && t.slots()==1;
@@ -272,7 +283,10 @@ public final class OrderTrackerTest {
         for(String type:List.of("transactions","sessions","events","notifications"))assert t.store.list(t.profile,type).isEmpty();
         assert session.unitCost("Coal",300)==5 && settings.afk.saved.size()==1;
         t.detect("banana",true);
-        assert t.orders().size()==2 && !t.alerts.notices.isEmpty() && session.stock().isEmpty();
+        assert t.orders().size()==2 && !t.alerts.notices.isEmpty();
+        assert t.orders().stream().allMatch(o->o.knownClaims()==0);
+        assert t.store.count(t.profile,"transactions")==1&&session.stock().size()==1;
+        assert session.unitCost("Coal",1000)==4&&session.unitCost("Coal",1001)<0;
         assert !t.events(t.orders().getFirst().id).isEmpty();
         t.disconnect();
         assert t.orders().isEmpty() && !t.manualProfile("apple");

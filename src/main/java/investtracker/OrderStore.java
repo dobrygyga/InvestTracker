@@ -127,7 +127,7 @@ final class OrderStore implements AutoCloseable {
     synchronized OrderRecords.Profile loadProfile(String profile){
         try(PreparedStatement p=db.prepareStatement("""
                 SELECT profile,type,id,time,json FROM records
-                WHERE profile=?1 AND (type IN ('portfolios','orders','stock','alerts')
+                WHERE profile=?1 AND (type IN ('portfolios','orders','stock','alerts','reconciliation')
                   OR rowid IN (SELECT rowid FROM records WHERE profile=?1 AND type='events'
                                ORDER BY time DESC,rowid DESC LIMIT 5000)
                   OR rowid IN (SELECT rowid FROM records WHERE profile=?1 AND type='notifications'
@@ -176,7 +176,7 @@ final class OrderStore implements AutoCloseable {
         backup();
         try(PreparedStatement remove=db.prepareStatement("""
                 DELETE FROM records WHERE profile=? AND (
-                    type IN ('events','transactions','notifications','sessions')
+                    type IN ('events','transactions','notifications','sessions','reconciliation')
                     OR (type='orders' AND json_extract(json,'$.state') IN ('CLAIMED','CANCELLED','FLIPPED')))
                 """);
             PreparedStatement save=db.prepareStatement("""
