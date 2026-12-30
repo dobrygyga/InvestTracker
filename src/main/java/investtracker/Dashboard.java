@@ -92,7 +92,7 @@ final class Dashboard {
     }
     void message(String m){notice=m;notifyUntil=now+4500;}
     void changed(){
-        s.save();offset=0;session.setBazaarTax(s.tax(market.quad));
+        s.save();offset=0;session.setBazaarTax(s.observedTax(market.quad,market.mayorKnown));
     }
     void click(int x,int y){
         clickX=x;afk.release();alertPanel.release();
@@ -183,9 +183,9 @@ final class Dashboard {
         p.symbol(5,42,606,GRAY);p.text("Сессия",67,606,20,GRAY);
         p.bold(timer(stats.seconds()),30,649,34,FG);
         button("Сбросить",30,678,176,40,false,()->reset=true);
-        String[] titles={"Бюджет", "Прибыль сессии ≈","Позиции",auction?"Резерв AH":"Налог Bazaar"};
-        String[] values={money(s.budget),delta(stats.profit()),""+session.holdings(auction).size(),
-                auction?s.ahFee+"%":number(s.tax(market.quad)*100)+"%" + (s.derpy==0&&!market.mayorKnown?" *":"")};
+        String[] titles={"Бюджет",stats.estimated()?"Прибыль сессии ≈":"Прибыль сессии","Позиции",auction?"Резерв AH":"Налог Bazaar"};
+        String[] values={money(s.budget),stats.unknown()?"—":delta(stats.profit()),""+session.holdings(auction).size(),
+                auction?s.ahFee+"%":number(s.tax(market.quad)*100)+"%"+(s.observedTax(market.quad,market.mayorKnown).known()?"":" *")};
         if(tab==AFK){
             titles[0]=s.afk.config.wallet?"Кошелёк":"Лимит вручную";
             values[0]=s.afk.config.wallet?(s.afk.purse<0?"—":money(s.afk.purse)):money(s.afk.config.limit);
@@ -212,6 +212,7 @@ final class Dashboard {
         p.text(status,55,760,17,FG);
         String msg=auction?"BIN · выборка, не весь рынок":"Доход и сроки — оценка, сверяй цены в игре";
         if(s.derpy==0 && !market.mayorKnown && !auction) msg="* Мэр не подтверждён. Проверь налог в настройках";
+        if(!s.levelConfirmed&&!auction)msg="* Налог оценочный. Выбери свой уровень Bazaar Flipper в настройках";
         if(field.equals("budget")||field.equals("quantity")||field.startsWith("afk."))msg="Новое значение • Enter — принять, Esc — отменить";
         if(tab==AFK&&s.afk.readError)msg="Файл портфелей повреждён. Сохранение отключено";
         if(orders.pendingCount()>0)msg="Сверка профиля • отложено операций: "+orders.pendingCount()+" • Управление данными";
@@ -387,7 +388,7 @@ final class Dashboard {
             button("Сбросить фильтры",300,662,243,42,false,()->{s.maxRisk=100;s.minRoi=liquidity=0;changed();});
             return;
         }
-        choices("Bazaar Flipper",366,new String[]{"Нет · 1,25%","I · 1,125%","II · 1%"},s.level,i->s.level=i);
+        choices("Bazaar Flipper",366,new String[]{"Нет · 1,25%","I · 1,125%","II · 1%"},s.level,i->{s.level=i;s.levelConfirmed=true;});
         choices("Налог Derpy",431,new String[]{"Авто","Обычный","×4"},s.derpy,i->s.derpy=i);
         p.text("Резерв на комиссии AH",300,517,21,FG);
         step(640,496,s.ahFee+"%",()->{s.ahFee=Math.max(0,s.ahFee-1);changed();},()->{s.ahFee=Math.min(30,s.ahFee+1);changed();});
@@ -443,14 +444,17 @@ final class Dashboard {
             button("Настройки",555,594,215,46,false,()->go(6));
         }else{
             Session.Snapshot all=session.snapshot(now);
-            info("Доход на этом рынке за час",stats.seconds()<60?"—":money(stats.profit()*3600/stats.seconds()),0,0,ACC);
+            info(stats.estimated()?"Доход в час ≈":"Доход в час",stats.unknown()||stats.seconds()<60?"—":money(stats.profit()*3600/stats.seconds()),0,0,ACC);
             info("Закрытые позиции",""+stats.completed(),1,0,FG);
             info("Остаток по себестоимости",money(stats.invested()),0,1,FG);
             info("Длительность сессии",timer(stats.seconds()),1,1,FG);
-            info("Оба рынка · прибыль ≈",delta(all.profit()),0,2,all.profit()>=0?GREEN:RED);
+            info(all.estimated()?"Оба рынка · прибыль ≈":"Оба рынка · прибыль",all.unknown()?"—":delta(all.profit()),0,2,all.profit()>=0?GREEN:RED);
             info("Оба рынка · вложено",money(all.invested()),1,2,FG);
-            p.text("Учитываются подтверждённые операции из чата. Пропуски сообщений снижают точность.",304,601,19,GRAY);
-            p.text("Расходы на размещение AH могут отсутствовать в сообщениях.",304,643,19,GRAY);
+            var m=stats.money();
+            p.fit("Выручка "+money(m.revenue())+"   ·   Без цены покупки "+money(m.unpriced())+
+                    "   ·   Подтверждено "+delta(m.confirmed())+"   ·   ROI "+(m.roi()==null?"—":format("%.2f%%",m.roi())),304,601,19,FG,1110);
+            p.text(m.missingFees()?"AH · комиссия размещения неизвестна. Результат по FIFO оценочный.":
+                    "Прибыль рассчитана только для товаров с известной ценой покупки.",304,643,19,GRAY);
         }
     }
 }

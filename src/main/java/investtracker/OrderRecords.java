@@ -67,6 +67,9 @@ final class OrderRecords {
         final List<Alerts.Notice> notices=new ArrayList<>();
         final List<OrderTracker.Unresolved> unresolved=new ArrayList<>();
         Alerts.Options options=new Alerts.Options();
+        Session.Snapshot snapshot;
+        String run;
+        final Map<String,Session.Trade> transactions=new LinkedHashMap<>();
     }
     static Profile profile(ResultSet rs)throws SQLException{
         var result=new Profile();
@@ -79,11 +82,12 @@ final class OrderRecords {
     private static String validate(ResultSet rs,Profile result)throws SQLException{
         String profile=null,owner=null;
         Set<String> orders=new HashSet<>();
+        Map<String,OrderTracker.Order> reservations=new HashMap<>();
         Map<String,Set<String>> plans=new HashMap<>();
         while(rs.next()){
             String key=rs.getString(1),type=rs.getString(2),id=rs.getString(3),json=rs.getString(5);
             long time=rs.getLong(4);
-            if(!key.equals(profile)){profile=key;orders.clear();plans.clear();}
+            if(!key.equals(profile)){profile=key;orders.clear();plans.clear();reservations.clear();}
             try{
                 require(!key.isBlank()&&!id.isBlank()&&time>=0);
                 if(key.equals("_meta")){
@@ -108,6 +112,11 @@ final class OrderRecords {
                     Map<Product,Integer> inventory=new HashMap<>();
                     for(var lot:data.getAsJsonArray()){
                         var t=trade(lot.getAsJsonObject(),true,0);
+                        if(t.reservation()!=null){
+                            var sale=reservations.remove(t.reservation());
+                            require(sale!=null&&!sale.basisReset&&!t.auction()&&sale.item.equals(t.item())
+                                    &&t.quantity()<=sale.quantity&&close(t.amount(),sale.cost*t.quantity()));
+                        }
                         inventory.merge(new Product(t.auction(),t.item().strip()),t.quantity(),Math::addExact);
                         if(result!=null)result.stock.add(t);
                     }
@@ -122,6 +131,12 @@ final class OrderRecords {
                                 &&event.quantity()>=-1&&event.quantity()<=Bazaar.MAX_QUANTITY);
                         if(event.kind()==OrderParser.Kind.CLAIM)
                             require(ClaimLedger.Receipt.of(event,observation.time()).valid());
+                        if(observation.transfer()!=null){
+                            var transfer=trade(value.getAsJsonObject().getAsJsonObject("transfer"),false,observation.time());
+                            require(event.kind()==OrderParser.Kind.CLAIM&&!transfer.auction()&&transfer.purchase()==event.buy()
+                                    &&transfer.item().equals(event.item().strip())&&transfer.quantity()==event.quantity()
+                                    &&close(transfer.amount(),ClaimLedger.Receipt.of(event,observation.time()).amount()));
+                        }
                         if(result!=null)result.unresolved.add(observation);
                     }
                     continue;
@@ -140,11 +155,17 @@ final class OrderRecords {
                         require(switch(o.state){
                             case "ACTIVE","UNKNOWN","CANCELLED" -> true;
                             case "FILLED" -> o.filled==o.quantity;
-                            case "CLAIMED","FLIPPED" -> o.filled==o.quantity&&o.claimed==o.quantity;
+                            case "CLAIMED" -> o.filled==o.quantity&&o.claimed==o.quantity;
+                            case "FLIPPED" -> o.buy&&o.filled==o.quantity&&(o.claimed==0||o.claimed==o.quantity);
                             default -> false;
                         });
                         if(!o.planId.isEmpty()&&plans.containsKey(o.planId))
                             require(plans.get(o.planId).contains(o.product));
+                        require(o.netReceived>=0&&o.consumedCost>=0&&(!o.basisReset||o.reserved()&&o.cost==-1));
+                        if(o.flipFrom!=null){
+                            require(!o.buy&&!o.flipFrom.isBlank()&&!o.flipFrom.equals(o.id));
+                            reservations.put(o.id,o);
+                        }
                         if(result!=null)result.orders.add(o);
                     }
                     case "events" -> {
@@ -158,11 +179,22 @@ final class OrderRecords {
                                 &&(n.order.isEmpty()||orders.contains(n.order)));
                         if(result!=null)result.notices.add(n);
                     }
-                    case "transactions" -> trade(obj,false,time);
+                    case "transactions" -> {
+                        var trade=trade(obj,false,time);
+                        if(result!=null)result.transactions.put(id,trade);
+                    }
                     case "sessions" -> {
                         fields(obj,"seconds","profit","invested","completed","item","stage","done","total");
                         var s=read(obj,Session.Snapshot.class);
                         require(s.seconds()>=0&&s.invested()>=0&&s.completed()>=0&&s.done()>=0&&s.done()<=s.total());
+                        if(s.bz()!=null||s.ah()!=null){
+                            require(s.money()!=null&&s.bz()!=null&&s.ah()!=null&&s.start()>=-1);
+                            require(s.money().equals(s.bz().plus(s.ah()))&&s.money().profit()==s.profit());
+                            for(var totals:List.of(s.bz(),s.ah()))
+                                require(totals.revenue()>=0&&totals.unpriced()>=0&&totals.unpriced()<=totals.revenue()
+                                        &&totals.basis()>=0&&totals.completed()>=0);
+                            if(result!=null&&s.start()>=0){result.snapshot=s;result.run=id;}
+                        }
                     }
                     case "alerts" -> {
                         require(id.equals("config"));
@@ -182,10 +214,24 @@ final class OrderRecords {
         }
         return owner;
     }
+    private static boolean close(double a,double b){
+        return Math.abs(a-b)<=Math.max(1e-6,Math.ulp(Math.max(Math.abs(a),Math.abs(b)))*16);
+    }
     private static Session.Trade trade(JsonObject data,boolean stock,long time){
         fields(data,"auction","purchase","item","quantity","amount","time");
         var t=read(data,Session.Trade.class);
         require(Session.validTrade(t.item(),t.quantity(),t.amount(),t.time())&&t.time()==time&&(!stock||t.purchase()));
+        require(t.unknownQuantity()>=0&&t.unknownQuantity()<=t.quantity());
+        if(t.taxRate()!=null)require(!t.purchase()&&!t.auction()&&t.gross()!=null&&t.taxRate()>=0
+                &&t.taxRate()<1&&close(t.gross()*(1-t.taxRate()),t.amount()));
+        if(t.net()!=null)require(!t.purchase()&&close(t.amount(),t.net()));
+        if(t.basis()!=null||t.roi()!=null||t.profit()!=null){
+            require(!t.purchase()&&t.basis()!=null&&t.basis()>0&&t.profit()!=null&&t.roi()!=null
+                    &&t.unknownQuantity()<t.quantity());
+            double priced=t.amount()*((double)(t.quantity()-t.unknownQuantity())/t.quantity());
+            require(close(priced-t.basis(),t.profit())&&close(t.profit()*100/t.basis(),t.roi()));
+        }
+        if("CLAIM_SELL".equals(t.source()))require(t.taxRate()==null&&t.net()!=null);
         return t;
     }
     // Annotate the export without rewriting historical evidence in SQLite.

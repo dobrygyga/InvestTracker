@@ -86,7 +86,7 @@ public final class InvestTracker implements ClientModInitializer {
                 orders.connect(mc.player.getUUID().toString(),mc.getConnection());
                 long now=System.currentTimeMillis();
                 String text=message.getString();
-                orders.receive(text,now,settings.tax(market.quad));
+                orders.receive(text,now,settings.observedTax(market.quad,market.mayorKnown));
             }
         });
         ScreenEvents.AFTER_INIT.register((mc,screen,w,h)->{

@@ -13,6 +13,7 @@ final class Settings {
     int derpy=0; // automatic, normal, x4
     final Set<String> favorites=new TreeSet<>();
     boolean ioError;
+    boolean levelConfirmed;
 
     Settings(Path path){this(path,path==null);}
     Settings(Path path,boolean standalone) {
@@ -24,6 +25,7 @@ final class Settings {
             p.load(r);
             quantity=(int)read(p,"quantity",1000,1,71680);
             level=(int)read(p,"level",0,0,2);
+            levelConfirmed=Boolean.parseBoolean(p.getProperty("levelConfirmed","false"));
             budget=read(p,"budget",10_000_000,1,15_000_000_000L);
             ahFee=(int)read(p,"ahFee",3,0,30);
             hudScale=(int)read(p,"hudScale",100,65,125);
@@ -44,6 +46,11 @@ final class Settings {
     double tax(boolean quad) {
         return (.0125-level*.00125)*((derpy==2 || (derpy==0 && quad))?4:1);
     }
+    Session.Tax observedTax(boolean quad,boolean mayorKnown){
+        String source=derpy!=0?"MANUAL":mayorKnown?"MAYOR":"MAYOR_UNKNOWN";
+        return new Session.Tax(tax(quad),source+(levelConfirmed?"_LEVEL_"+level:"_LEVEL_UNKNOWN"),
+                levelConfirmed&&(derpy!=0||mayorKnown));
+    }
 
     void save(){
         if(path==null)return;
@@ -51,6 +58,7 @@ final class Settings {
         p.setProperty("quantity",""+quantity);
         p.setProperty("budget",""+budget);
         p.setProperty("level",""+level);
+        p.setProperty("levelConfirmed",""+levelConfirmed);
         p.setProperty("ahFee",""+ahFee);
         p.setProperty("derpy",""+derpy);
         p.setProperty("hud",""+hud);

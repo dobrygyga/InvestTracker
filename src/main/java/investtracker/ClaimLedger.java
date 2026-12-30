@@ -5,9 +5,12 @@ import java.util.*;
 /** Evidence local to one order. A menu value is cumulative, a receipt is incremental.
  * Neither elapsed time nor reloading creates credit for another money transfer. */
 final class ClaimLedger {
-    record Receipt(int quantity,double amount,long time) {
+    record Receipt(int quantity,double amount,long time,String raw,boolean estimated,Double gross) {
         static Receipt of(OrderParser.Event e,long time){
-            return new Receipt(e.quantity(),e.buy()?e.purchaseCost():e.coins(),time);
+            double amount=e.buy()?e.purchaseCost():e.coins();
+            boolean exact=e.moneyPrecision()==OrderParser.Precision.EXACT||e.buy()&&e.price()>0;
+            Double gross=!e.buy()&&e.price()>0?e.quantity()*e.price():null;
+            return new Receipt(e.quantity(),amount,time,e.numbers()==null?null:e.numbers().coins(),!exact,gross);
         }
         boolean valid(){return quantity>0&&amount>0&&amount<1e15&&time>=0;}
     }

@@ -211,6 +211,12 @@ final class OrderPanel {
         String[] labels={"Моя цена","Лучшая цена",row.buy?"Осталось купить":"Осталось продать",row.buy?"В резерве":"Закупка за штуку"};
         String[] values={price(row.price),a==null?"—":price(a.best()),row.needsReview||row.filled<0?"—":number(left),
                 row.buy?(row.active()&&!row.needsReview&&row.filled>=0&&row.price>0?money(left*row.price):"—"):price(row.cost)};
+        if(!row.buy&&row.netReceived>0){
+            labels[1]="Получено чистыми";values[1]=(row.estimate?"≈ ":"")+money(row.netReceived);
+            labels[3]=row.estimate?"Прибыль ≈ / ROI":"Прибыль / ROI";
+            values[3]=row.consumedCost>0?delta(row.realized)+format(" / %.2f%%",100*row.realized/row.consumedCost)
+                    :row.basisReset?"Цена сброшена":"Без цены покупки";
+        }
         for(int i=0;i<labels.length;i++){
             int y=497+39*i;
             p.text(labels[i],301,y,19,GRAY);p.end(values[i],826,y,20,FG);

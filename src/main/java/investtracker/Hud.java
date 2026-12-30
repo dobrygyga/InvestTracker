@@ -39,11 +39,13 @@ final class Hud {
                 p.text("F8 → Управление данными",20,208,19,GRAY);
                 return;
             }
-            String[] titles={"Сессия","Прибыль ≈","Монет/час","Открытые позиции"};
-            String[] values={timer(s.seconds()),delta(s.profit()),s.seconds()<60?"—":money(s.profit()*3600/s.seconds()),""+count};
+            boolean unpriced=s.money()!=null&&s.money().unpriced()>0;
+            String[] titles={"Сессия",s.estimated()?"Прибыль ≈":"Прибыль",unpriced?"Без цены покупки":"Монет/час","Открытые позиции"};
+            String[] values={timer(s.seconds()),s.unknown()?"—":delta(s.profit()),
+                    unpriced?money(s.money().unpriced()):s.seconds()<60?"—":money(s.profit()*3600/s.seconds()),""+count};
             for(int i=0;i<(orders?3:4);i++){
                 p.text(titles[i],20,78+i*32,21,FG);
-                p.end(values[i],380,78+i*32,21,i==1 || i==2?s.profit()<0?RED:GREEN:FG);
+                p.end(values[i],380,78+i*32,21,i==2&&unpriced?AMBER:i==1 || i==2?s.profit()<0?RED:GREEN:FG);
             }
             if(orders){orders(p,tracker,maxSlots,s);return;}
             p.line(20,198,380,198,0x494952,1);

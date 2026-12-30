@@ -128,6 +128,8 @@ final class OrderStore implements AutoCloseable {
         try(PreparedStatement p=db.prepareStatement("""
                 SELECT profile,type,id,time,json FROM records
                 WHERE profile=?1 AND (type IN ('portfolios','orders','stock','alerts','reconciliation')
+                  OR rowid=(SELECT rowid FROM records WHERE profile=?1 AND type='sessions' ORDER BY rowid DESC LIMIT 1)
+                  OR rowid IN (SELECT rowid FROM records WHERE profile=?1 AND type='transactions' ORDER BY rowid DESC LIMIT 200)
                   OR rowid IN (SELECT rowid FROM records WHERE profile=?1 AND type='events'
                                ORDER BY time DESC,rowid DESC LIMIT 5000)
                   OR rowid IN (SELECT rowid FROM records WHERE profile=?1 AND type='notifications'
