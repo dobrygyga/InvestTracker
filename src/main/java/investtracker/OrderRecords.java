@@ -146,6 +146,7 @@ final class OrderRecords {
                     case "orders" -> {
                         fields(obj,"id","item","state","buy","quantity","filled");
                         var o=read(obj,OrderTracker.Order.class);
+                        require(o.lastQuote>=0&&o.signals!=null&&o.signals.values().stream().allMatch(v->v!=null&&v>=-1));
                         require(id.equals(o.id)&&orders.add(id)&&!o.item.isBlank()&&o.updated==time
                                 &&o.started>=0&&o.completed>=0&&o.quantity>0&&o.quantity<=Bazaar.MAX_QUANTITY
                                 &&o.filled>=-1&&o.filled<=o.quantity&&o.claimed>=-1&&o.claimedMinimum>=0
@@ -175,7 +176,7 @@ final class OrderRecords {
                     }
                     case "notifications" -> {
                         var n=read(obj,Alerts.Notice.class);
-                        require(id.equals(n.id)&&n.time==time&&n.kind!=null&&!n.text.isBlank()
+                        require(id.equals(n.id)&&n.time==time&&n.kind!=null&&n.marketStamp>=0&&!n.text.isBlank()
                                 &&(n.order.isEmpty()||orders.contains(n.order)));
                         if(result!=null)result.notices.add(n);
                     }

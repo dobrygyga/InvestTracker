@@ -12,7 +12,7 @@ public final class OverlayTest {
         String name="";
         public void setFocused(boolean focus){}
         public boolean isFocused(){return open;}
-        public boolean keyPressed(KeyEvent e){if(e.isEscape())open=false;return false;}
+        public boolean keyPressed(KeyEvent e){if(e.isEscape()||e.key()==InputConstants.KEY_F8)open=false;return false;}
         public boolean charTyped(CharacterEvent e){
             if(e.isAllowedChatCharacter())name+=e.codepointAsString();
             return true;
@@ -42,12 +42,16 @@ public final class OverlayTest {
         assert !input.scroll(0,0,0,-1) && view.scroll==-1;
         assert !input.click(right,false,open) && !input.releaseMouse(right) && view.open;
         assert !input.click(left,false,open) && !view.open && view.clicks==2;
+        assert !input.click(left,false,open) && !view.open;
         assert !input.drag(left,1,1) && !input.releaseMouse(left);
         assert input.click(left,false,open) && input.releaseMouse(left);
         assert !input.click(right,true,open) && view.open && !input.releaseMouse(right);
         assert !input.press(esc,false,open) && !view.open;
         assert !input.press(esc,false,open) && !input.releaseKey(esc);
         assert input.press(esc,false,open) && input.releaseKey(esc);
+        assert !input.press(f8,true,open) && view.open && !input.releaseKey(f8);
+        assert !input.press(f8,true,open) && !view.open;
+        assert !input.press(f8,true,open) && !view.open && !input.releaseKey(f8);
         System.out.println("OverlayTest OK (key repeats, mouse capture, Cyrillic input)");
     }
 }

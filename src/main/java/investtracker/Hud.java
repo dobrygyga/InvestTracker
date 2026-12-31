@@ -9,19 +9,23 @@ final class Hud {
     static final int WIDTH=400, HEIGHT=330;
     static int height(boolean ah){return ah?HEIGHT:424;}
     // Only English trade menus. Avoid interpreting generic Minecraft inventories as markets.
-    static int menu(String title) {
+    static int menu(String title){return menu(title,0);}
+    static int menu(String title,int navigation) {
         String s=title.replaceAll("§.","").strip().toLowerCase(Locale.ROOT);
-        if(s.startsWith("bazaar") || OrderParser.isOrders(title)
-            || s.startsWith("create buy order") || s.startsWith("create sell offer")
-            || s.startsWith("buy instantly") || s.startsWith("sell instantly")
-            || s.startsWith("buy order options") || s.startsWith("sell offer options")
-            || s.startsWith("flip order"))return 1;
-        if(s.startsWith("auction house") || s.startsWith("auctions browser") ||
-            s.contains("auction view") || s.startsWith("manage auctions") ||
-            s.startsWith("create auction") || s.startsWith("create bin auction") ||
-            s.startsWith("your bids") || s.startsWith("auction browser") ||
-            s.startsWith("auctions:") || s.startsWith("bin auction"))return 2;
+        if(s.matches("bazaar(?:\\s*[➜➤→:(].*)?")||s.contains("bazaar")&&OrderParser.isOrders(title))return 1;
+        if(s.matches("(?:auction house|auctions? browser|(?:bin )?auction view|manage auctions|create (?:bin )?auction|bin auction)(?:\\s*[➜➤→:(].*)?")
+                ||s.startsWith("auctions:"))return 2;
+        if(navigation==1&&(OrderParser.isOrders(title)||s.contains("➜")||
+                s.matches("(?:create buy order|create sell offer|buy instantly|sell instantly|buy order options|sell offer options|flip order)\\b.*")))return 1;
+        if(navigation==2&&(s.startsWith("your bids")||s.contains("➜")))return 2;
         return 0;
+    }
+    record Layout(int kind,int x,int y,int width,int height){}
+    static Layout layout(boolean hypixel,boolean enabled,int kind,int width,int height,int scale){
+        if(!hypixel||!enabled||kind!=1&&kind!=2)return null;
+        int gap=Math.max(3,width/72),available=(width-176)/2-2*gap;
+        int w=Math.min(available,Math.min((int)(width*.24*scale/100),(height-2*gap)*WIDTH/height(kind==2)));
+        return w<56?null:new Layout(kind,width-gap-w,gap,w,w*height(kind==2)/WIDTH);
     }
     static void render(BufferedImage image,Function<String,BufferedImage> icons,Session.Snapshot s,boolean ah,int count){
         render(image,icons,s,ah,count,null,0);
@@ -34,9 +38,9 @@ final class Hud {
             p.logo(20,29,8);p.bold("InvestTracker",65,29,24,FG);p.end(ah?"AH":"BAZAAR",380,29,18,ACC);
             p.line(20,55,380,55,0x494952,1);
             if(tracker!=null&&(!tracker.error.isEmpty()||!tracker.profileWarning().isEmpty())){
-                p.bold(!tracker.error.isEmpty()?"Данные недоступны":"Требуется сверка",20,106,22,AMBER);
+                p.bold(!tracker.error.isEmpty()?"Данные недоступны":tracker.loading()?"Загрузка профиля":"Требуется сверка",20,106,22,tracker.loading()?ACC:AMBER);
                 p.fit(!tracker.error.isEmpty()?tracker.error:tracker.profileWarning(),20,156,18,FG,360);
-                p.text("F8 → Управление данными",20,208,19,GRAY);
+                if(!tracker.loading())p.text("F8 → Управление данными",20,208,19,GRAY);
                 return;
             }
             boolean unpriced=s.money()!=null&&s.money().unpriced()>0;
@@ -63,27 +67,41 @@ final class Hud {
         p.box(20,y+87,360,8,4,0x545360);
         if(s.total()>0)p.box(20,y+87,(int)(360d*s.done()/s.total()),8,4,ACC);
     }
+    record Coverage(int known,int outbid,int missing){
+        String label(){
+            if(missing==0)return known==0?"—":Integer.toString(outbid);
+            return (known==0?"Нет данных":outbid+" · нет данных")+" ("+missing+")";
+        }
+    }
+    static Coverage coverage(OrderTracker tracker,long now){
+        int known=0,outbid=0,missing=0;
+        for(var row:tracker.openOrders()){
+            if("FILLED".equals(row.state))continue;
+            switch(tracker.competition(row,now)){
+                case OUTBID -> {known++;outbid++;}
+                case COMPETITIVE -> known++;
+                case UNKNOWN -> missing++;
+            }
+        }
+        return new Coverage(known,outbid,missing);
+    }
     private static void orders(Paint p,OrderTracker tracker,int maxSlots,Session.Snapshot s){
         var counts=tracker.slotCounts();
-        int slots=counts.occupied(),unknown=counts.unknown(),ready=0,outbid=0;
+        int slots=counts.occupied(),unknown=counts.unknown(),ready=0;
         long now=System.currentTimeMillis();
-        boolean incomplete=false;
+        var coverage=coverage(tracker,now);
         OrderTracker.Order latest=null;
         for(var row:tracker.openOrders()){
             if(!row.active())continue;
             if("FILLED".equals(row.state))ready++;
-            if("ACTIVE".equals(row.state)){
-                if(tracker.advice(row,now)==null)incomplete=true;
-                else if(row.outbid)outbid++;
-            }
             if(latest==null || row.updated>latest.updated)latest=row;
         }
         p.line(20,166,380,166,0x494952,1);
         p.text("Ордера",20,190,21,FG);
         p.end(unknown>0?slots+"  ·  сверить "+unknown:slots+" / "+maxSlots,380,190,21,unknown>0?AMBER:FG);
         p.text("Заполнены",20,222,21,FG);p.end(""+ready,380,222,21,GREEN);
-        String count=incomplete?(outbid==0?"—":"≥ "+outbid):Integer.toString(outbid);
-        p.text("Перебиты",20,254,21,FG);p.end(count,380,254,21,outbid>0?RED:GRAY);
+        p.text("Перебиты",20,254,21,FG);
+        p.end(coverage.label(),380,254,19,coverage.outbid()>0?RED:coverage.missing()>0?AMBER:GRAY);
         p.line(20,278,380,278,0x494952,1);
         if(latest==null){
             if(unknown==0&&!s.item().isEmpty()){lastTrade(p,s,304);return;}

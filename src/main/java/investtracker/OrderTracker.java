@@ -15,11 +15,16 @@ final class OrderTracker implements AutoCloseable {
             try{
                 Order copy=(Order)super.clone();
                 copy.claims=claims.copy();
+                copy.signals=new EnumMap<>(signals);
                 return copy;
             }catch(CloneNotSupportedException impossible){throw new AssertionError(impossible);}
         }
         String id=UUID.randomUUID().toString(),item="",product="",portfolio="",planId="",source="",state="ACTIVE";
         boolean buy,exact,needsReview;
+        // Scope is inherited from the order's SQLite profile. An absent market
+        // key means the condition has ended. -1 means active but not sent yet.
+        EnumMap<Alerts.Kind,Long> signals=new EnumMap<>(Alerts.Kind.class);
+        long lastQuote;
         String historicalPlanId="",historicalPortfolio="";
         OrderParser.Numbers reading;
         transient boolean outbid,continuous;
@@ -265,6 +270,11 @@ final class OrderTracker implements AutoCloseable {
                 lastPage!=market.bz.page||!lastPage.current(now,market.options(settings)))return null;
         return advice.get(o.id);
     }
+    enum Competition { OUTBID, COMPETITIVE, UNKNOWN }
+    Competition competition(Order o,long now){
+        if(advice(o,now)==null)return Competition.UNKNOWN;
+        return o.outbid?Competition.OUTBID:Competition.COMPETITIVE;
+    }
     // The account is part of the profile key. A new connection or restore invalidates
     // even callbacks whose displayed profile name happens to be the same.
     record Context(long connection,String profile,long database,long generation){}
@@ -281,6 +291,7 @@ final class OrderTracker implements AutoCloseable {
                 &&c.database==database();
     }
     boolean ready(){return current(loaded)&&!loading&&error.isEmpty();}
+    boolean loading(){return loading;}
     boolean uncertain(){return disputed||profile.endsWith(":unknown");}
     boolean observing(){return ready()&&!uncertain()&&!account.isEmpty()&&!reviewAfterPause&&(queue==null||!queue.paused);}
     void connect(String uuid){connect(uuid,null);}
@@ -1057,12 +1068,16 @@ final class OrderTracker implements AutoCloseable {
                 put("orders",o.id,o.updated,o);
             }
             Advice a=OrderAdvisor.evaluate(o,raw,expected.tax(),rows,alternatives,now);
-            if(a==null){o.outbid=false;continue;}
+            if(a==null||page.updated()<o.lastQuote||!Double.isFinite(a.suggested())||
+                    a.minutes()<=0||a.faster()<=0){o.outbid=false;continue;}
             advice.put(o.id,a);
-            boolean was=o.outbid;
+            boolean was=o.signals.containsKey(Alerts.Kind.OUTBID);
             o.outbid=o.price>0&&a.best()>0&&(o.buy?a.best()>o.price:a.best()<o.price);
-            if(was!=o.outbid)log(o,now,o.outbid?"Перебит • "+number(a.best()):"Цена снова лучшая");
+            if(page.updated()==o.lastQuote)continue; // Repricing the cache is not a new observation.
+            o.lastQuote=page.updated();
             alerts.market(o,a,now);
+            if(was!=o.outbid)log(o,now,o.outbid?"Перебит • "+number(a.best()):"Цена снова лучшая");
+            else put("orders",o.id,o.updated,o);
         }
     }
     private Market.Page lastPage;

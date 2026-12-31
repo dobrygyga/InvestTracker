@@ -11,6 +11,23 @@ import net.minecraft.network.chat.Component;
 final class OrderScanner {
     private OrderScanner(){}
 
+    // Only consult the server's back button for submenus with ambiguous titles.
+    static int navigation(ContainerScreen screen){
+        var chest=screen.getMenu().getContainer();
+        for(int i=Math.max(0,chest.getContainerSize()-9);i<chest.getContainerSize();i++){
+            var stack=chest.getItem(i);
+            if(stack.isEmpty()||!"Go Back".equals(stack.getHoverName().getString()))continue;
+            var lore=stack.get(DataComponents.LORE);
+            if(lore==null)continue;
+            for(var component:lore.lines()){
+                String line=component.getString().strip();
+                if(line.equals("To Bazaar")||line.startsWith("To Bazaar ➜"))return 1;
+                if(line.equals("To Auction House")||line.equals("To Auctions Browser"))return 2;
+            }
+        }
+        return 0;
+    }
+
     static String profile(Minecraft mc,Runnable conflict){
         var connection=mc.getConnection();
         if(connection==null || mc.player==null)return "";

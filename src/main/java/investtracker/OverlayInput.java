@@ -51,6 +51,7 @@ final class OverlayInput {
 
     boolean click(MouseButtonEvent e,boolean toggle,Runnable open){
         var view=panel.get();
+        if(buttons.contains(e.button()))return false;
         if(view==null && !toggle)return true;
         buttons.add(e.button());
         if(view==null)open.run();

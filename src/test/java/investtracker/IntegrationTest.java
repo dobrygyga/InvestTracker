@@ -72,6 +72,35 @@ public final class IntegrationTest {
         Hud.render(hud,null,t.snapshot(false,now),false,0);
         int alpha=hud.getRGB(8,80)>>>24;
         check(alpha>110&&alpha<200,"overlay alpha");
+        menus(now);
         m.close();
+    }
+    private static void menus(long now){
+        check(Hud.menu("Manage Orders")==0&&Hud.menu("Manage Orders",1)==1,"order submenu needs evidence");
+        check(Hud.menu("Mining ➜ Coal",1)==1&&Hud.menu("Your Bids",2)==2,"navigation");
+        check(Hud.menu("BazaarStorage")==0&&Hud.menu("My Auction View chest")==0,"false matches");
+        check(Hud.layout(true,true,Hud.menu("Chest"),800,480,100)==null,"ordinary chest");
+        check(Hud.layout(false,true,1,800,480,100)==null&&Hud.layout(true,false,2,800,480,100)==null,"server and setting");
+        var session=new Session();
+        check(session.snapshot(false,now).seconds()==0,"no trades yet");
+        session.accept("[Bazaar] Bought 10x Coal for 40 coins!",now);
+        session.accept("You purchased Coal for 100 coins!",now+1000);
+        for(boolean ah:new boolean[]{false,true}){
+            int kind=Hud.menu(ah?"BIN Auction View":"Bazaar ➜ Mining");
+            var box=Hud.layout(true,true,kind,800,480,100);
+            check(box!=null&&box.x()>488&&box.y()>0&&box.y()==800-box.x()-box.width(),"top right");
+            check(Hud.layout(true,true,kind,270,480,100)==null,"insufficient width");
+            check(Hud.layout(true,true,kind,800,45,100)==null,"insufficient height");
+            check(Hud.layout(true,true,0,800,480,100)==null,"menu closed");
+            var snapshot=session.snapshot(ah,now+65000);
+            check(snapshot.seconds()==65&&snapshot.item().equals("Coal")&&snapshot.stage().equals("Куплено")
+                    &&snapshot.done()==(ah?1:10)&&snapshot.total()==snapshot.done(),"item, stage, amount and timer");
+            var image=new BufferedImage(Hud.WIDTH,Hud.height(ah),BufferedImage.TYPE_INT_ARGB);
+            Hud.render(image,null,snapshot,ah,1);
+            check((image.getRGB(8,80)>>>24)==0xa4,"translucent HUD");
+            check((image.getRGB(90,312)&0xffffff)==(Paint.ACC&0xffffff),"progress bar");
+        }
+        session.reset();
+        check(session.snapshot(false,now+80000).seconds()==0&&session.snapshot(true,now+80000).item().isEmpty(),"manual reset");
     }
 }

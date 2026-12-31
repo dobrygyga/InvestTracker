@@ -106,9 +106,9 @@ public final class InvestTracker implements ClientModInitializer {
     private void notifyPlayer(Alerts.Notice n){
         Minecraft mc=Minecraft.getInstance();
         var opt=orders.alerts.options;
-        if(opt.sound.contains(n.kind)&&opt.volume>0)
+        if(opt.audible(n.kind))
             mc.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.EXPERIENCE_ORB_PICKUP,1f,opt.volume/100f));
-        if(opt.windows==2||opt.windows==1&&mc.getWindow().isIconified())
+        if(opt.desktop(n.kind,mc.getWindow().isIconified()))
             windows.show("InvestTracker • "+n.kind.title,n.text);
     }
 
@@ -117,8 +117,7 @@ public final class InvestTracker implements ClientModInitializer {
         var opt=orders.alerts.options;
         if(queue.isEmpty())return;
         long now=System.currentTimeMillis();
-        queue.removeIf(n->now-n.time>=opt.seconds*1000L);
-        if(!opt.enabled||opt.quiet)queue.clear();
+        queue.removeIf(n->!opt.display(n.kind)||now-n.time>=opt.seconds*1000L);
         if(queue.isEmpty())return;
         var current=queue.stream().limit(Math.clamp(opt.count,1,3)).toList();
         if(!current.equals(shown)){
@@ -145,21 +144,32 @@ public final class InvestTracker implements ClientModInitializer {
     // Replacing the screen would remove its container. Draw a modal layer after
     // the container (including its tooltips), and leave it open on the server.
     private void attachPanel(Screen parent,int kind){
-        overlayInput.bind(parent,key,()->overlay=new Panel(kind==2));
-        ScreenEvents.afterTick(parent).register(screen->{if(overlay!=null)overlay.tick();});
+        String title=parent.getTitle().getString();
+        boolean ambiguous=kind==0&&(Hud.menu(title,1)!=0||Hud.menu(title,2)!=0);
+        int[] context={kind};
+        overlayInput.bind(parent,key,()->overlay=new Panel(context[0]==2));
+        ScreenEvents.afterTick(parent).register(screen->{
+            if(ambiguous&&screen instanceof ContainerScreen chest&&hypixel(Minecraft.getInstance()))
+                context[0]=Hud.menu(title,OrderScanner.navigation(chest));
+            if(overlay!=null)overlay.tick();
+        });
         ScreenEvents.afterExtract(parent).register((screen,g,x,y,dt)->{
             if(overlay!=null){
                 g.nextStratum();
                 g.fill(0,0,g.guiWidth(),g.guiHeight(),0xad000000);
                 overlay.extractRenderState(g,x,y,dt);
-            }else if(hypixel(Minecraft.getInstance())){
-                if(kind!=0&&settings.hud)renderHud(g,kind);
-                renderNotices(g,kind!=0&&settings.hud);
+            }else{
+                boolean online=hypixel(Minecraft.getInstance());
+                var layout=Hud.layout(online,settings.hud,context[0],g.guiWidth(),g.guiHeight(),settings.hudScale);
+                if(layout!=null)renderHud(g,layout);
+                else lastMenu=0;
+                if(online)renderNotices(g,layout!=null);
             }
         });
         ScreenEvents.remove(parent).register(screen->{
             if(overlay!=null)overlay.onClose();
             overlayInput.reset();
+            lastMenu=0;
         });
     }
 
@@ -185,13 +195,10 @@ public final class InvestTracker implements ClientModInitializer {
         return -1;
     }
 
-    private void renderHud(GuiGraphicsExtractor g,int kind){
-        int gap=Math.max(3,g.guiWidth()/72);
-        int available=(g.guiWidth()-176)/2-2*gap;
-        int w=Math.min(available,Math.min((int)(g.guiWidth()*.24*settings.hudScale/100),g.guiHeight()*9/10));
-        if(w<56)return; // don't cover container slots at high GUI scale
+    private void renderHud(GuiGraphicsExtractor g,Hud.Layout layout){
+        int kind=layout.kind();
         boolean ah=kind==2;
-        int height=Hud.height(ah),h=w*height/Hud.WIDTH;
+        int height=Hud.height(ah);
         if(hud==null||hud.canvas.getHeight()!=height){
             if(hud!=null)hud.release();
             hud=new Surface("hud",Hud.WIDTH,height);
@@ -203,7 +210,7 @@ public final class InvestTracker implements ClientModInitializer {
             Hud.render(hud.canvas,icons::icon,session.snapshot(ah,now),ah,session.holdings(ah).size(),orders,14+7*settings.level);
             hud.upload();hudTime=now;lastMenu=kind;
         }
-        hud.draw(g,g.guiWidth()-gap-w,gap,w,h);
+        hud.draw(g,layout.x(),layout.y(),layout.width(),layout.height());
     }
 
     private static final class Surface {
@@ -300,9 +307,11 @@ public final class InvestTracker implements ClientModInitializer {
             ui.afk.drag(localX(e.x()));ui.alertPanel.drag(localX(e.x()));dirty=true;return true;
         }
         @Override public boolean mouseReleased(MouseButtonEvent e){
+            if(generation!=orders.generation())return true;
             ui.afk.release();ui.alertPanel.release();return true;
         }
         @Override public boolean mouseScrolled(double x,double y,double dx,double dy){
+            if(generation!=orders.generation())return true;
             if(dy!=0){ui.scroll(dy>0?-1:1);dirty=true;}
             return true;
         }

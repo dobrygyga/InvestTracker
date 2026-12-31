@@ -53,7 +53,9 @@ final class AlertPanel {
             p.bold(n.kind.title,398,y-14,22,n.read?GRAY:FG);
             p.label(n.text,398,y+15,19,GRAY,false,0,688);
             var at=Instant.ofEpochMilli(n.time).atZone(zone);
-            p.end((today.equals(at.toLocalDate())?CLOCK:DATE).format(at),1416,y-17,16,GRAY);
+            String source=n.marketStamp>0?"Оценка BZ API · снимок за "+Math.max(0,(n.time-n.marketStamp)/1000)+" с до сигнала":
+                    n.source==null?"":n.source;
+            p.end((source.isBlank()?"":source+"   ·   ")+(today.equals(at.toLocalDate())?CLOCK:DATE).format(at),1416,y-17,16,GRAY);
             ui.hit(294,y-38,1145,76,()->alerts.read(n));
             if(n.order!=null&&!n.order.isBlank()){
                 boolean compare=n.kind==Kind.OUTBID||n.kind==Kind.REPRICE;

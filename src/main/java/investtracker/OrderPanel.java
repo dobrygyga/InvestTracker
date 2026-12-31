@@ -76,7 +76,8 @@ final class OrderPanel {
         long elapsed=Math.max(0,now-row.updated)/1000;
         String age=elapsed<60?"только что":elapsed<3600?elapsed/60+" мин назад":
                 elapsed<86400?elapsed/3600+" ч назад":elapsed/86400+" д назад";
-        return (row.needsReview?"Нужна сверка":row.source==null || row.source.isBlank()?"Сверка":row.source)+"  ·  "+age;
+        String source=row.source==null||row.source.isBlank()?"":row.source+"  ·  ";
+        return (row.needsReview||"UNKNOWN".equals(row.state)?"Нужна сверка  ·  ":"")+source+age;
     }
     static void progress(Paint p,Order row,int x,int y,int w,int h){
         p.box(x,y,w,h,h/2,0x393b4a);
@@ -93,11 +94,15 @@ final class OrderPanel {
     }
     private static String price(double v){return Double.isFinite(v)&&v>0?number(v):"—";}
     private static String estimate(int minutes){return minutes<=0?"—":minutes+" мин";}
-    private boolean beaten(Order row){return row.outbid&&ui.orders.advice(row,now)!=null;}
+    private boolean beaten(Order row){return ui.orders.competition(row,now)==OrderTracker.Competition.OUTBID;}
     private String status(Order row){
         if(row.needsReview)return "Нужна сверка";
         return switch(row.state){
-            case "ACTIVE" -> beaten(row)?"Перебит":"Активен";
+            case "ACTIVE" -> switch(ui.orders.competition(row,now)){
+                case OUTBID -> "Перебит";
+                case COMPETITIVE -> "Активен";
+                case UNKNOWN -> "Нет данных";
+            };
             case "FILLED" -> "Заполнен";
             case "CLAIMED" -> "Забран";
             case "CANCELLED" -> "Отменён";

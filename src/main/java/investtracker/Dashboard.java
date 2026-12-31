@@ -220,9 +220,9 @@ final class Dashboard {
         Market.Feed f=market.feed(auction);
         boolean old=page==null||page.old(now);
         p.line(1,731,W-2,731,LINE,1);
-        String status=f.busy?"Обновление…":!f.error.isBlank()?f.error:page==null?"Ожидание API":old?"Устарело":"API подключён";
+        String status=f.busy?page==null?"Загрузка рынка…":"Обновление…":!f.error.isBlank()?f.error:page==null?"Ожидание API":old?"Устарело":"API подключён";
         p.dot(36,760,6,f.busy?ACC:old||!f.error.isBlank()?AMBER:GREEN);
-        p.text(status,55,760,17,FG);
+        p.label(status,55,760,17,!f.busy&&!f.error.isBlank()?AMBER:FG,false,0,240);
         String msg=auction?"BIN · выборка, не весь рынок":"Доход и сроки — оценка, сверяй цены в игре";
         if(!tax.known()&&!auction){
             boolean mayorUnknown=tax.source().startsWith("MAYOR_UNKNOWN");
@@ -236,8 +236,9 @@ final class Dashboard {
         if(now<notifyUntil&&!notice.isEmpty())msg=notice;
         if(!orders.error.isEmpty())msg=orders.error;
         if(s.ioError)msg="Не удалось сохранить настройки";
-        p.mid(msg,760,760,17,GRAY);
-        if(page!=null)p.end("Снимок · "+Math.max(0,(now-page.updated())/1000)+" с назад",1442,760,17,old?AMBER:GRAY);
+        boolean warning=!orders.error.isEmpty()||!orders.profileWarning().isEmpty()||s.ioError;
+        p.label(msg,760,760,17,orders.loading()?ACC:warning?AMBER:GRAY,false,1,910);
+        if(page!=null)p.end((auction?"BIN":"BZ")+" API · "+Math.max(0,(now-page.updated())/1000)+" с назад",1442,760,17,old?AMBER:GRAY);
     }
     private void resetPanel(){
         p.bold("Сбросить сессию обоих рынков?",304,289,32,FG);
