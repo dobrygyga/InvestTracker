@@ -78,10 +78,10 @@ final class OrderTracker implements AutoCloseable {
     OrderTracker(){this(new Settings(null),new Session(),new Market());}
     OrderTracker(Settings settings,Session session,Market market){
         this.settings=settings;this.session=session;this.market=market;
+        settings.afk.tracker=this;
     }
     void start(Path dir){
         queue=new LedgerQueue(this,dir,settings.path);
-        settings.afk.enqueue=plans->queue.plans(plans);
     }
     void tick(){
         if(queue!=null){
@@ -136,14 +136,35 @@ final class OrderTracker implements AutoCloseable {
         if(!current(c))return;
         copyState(result,opening);
         if(opening||plansChanged)settings.afk.copyFrom(result.settings.afk,opening);
+        planConflict|=result.planConflict;
         loaded=c;loading=false;
         if(!opening&&observing())for(var notice:result.signals)alerts.committed(notice.copy());
         if(opening)replay();
     }
-    void replacePlans(String json){
-        var plans=OrderRecords.plans(json);
-        settings.afk.saved.clear();settings.afk.saved.addAll(plans);
-        savePlans();
+    boolean planConflict;
+    void applyPlan(AfkBook.Plan snapshot,long expected,boolean rebuild,boolean delete){
+        planConflict=!settings.afk.apply(snapshot,expected,rebuild,delete);
+    }
+    Order linked(String id){
+        for(Order o:rows)if(o.planId.equals(id))return o;
+        return null;
+    }
+    private static void detach(Order o){
+        o.historicalPlanId=o.planId;o.historicalPortfolio=o.portfolio;
+        o.planId="";o.portfolio="";
+    }
+    boolean persistPlans(List<AfkBook.Plan> plans,String deleted){
+        if(!ready()||uncertain())return false;
+        var changes=new ArrayList<OrderStore.Row>();
+        changes.add(row("portfolios","plans",System.currentTimeMillis(),plans));
+        if(deleted!=null)for(Order o:rows)if(o.planId.equals(deleted)){
+            var copy=o.copy();detach(copy);
+            changes.add(row("orders",o.id,o.updated,copy));
+        }
+        write(changes);
+        if(!error.isEmpty())return false;
+        if(deleted!=null)for(Order o:rows)if(o.planId.equals(deleted))detach(o);
+        return true;
     }
     private void savePlans(){
         if(batch!=null)put("portfolios","plans",System.currentTimeMillis(),settings.afk.saved);
@@ -327,8 +348,7 @@ final class OrderTracker implements AutoCloseable {
         if(settings.afk.readError){loadFailed(request);return;}
         for(Order o:data.orders){
             if(!o.planId.isEmpty()&&settings.afk.saved.stream().noneMatch(p->p.id.equals(o.planId))){
-                o.historicalPlanId=o.planId;o.historicalPortfolio=o.portfolio;
-                o.planId="";o.portfolio="";
+                detach(o);
             }
         }
         rows.addAll(data.orders);history.putAll(data.history);
@@ -379,6 +399,7 @@ final class OrderTracker implements AutoCloseable {
                 if(o.open()||!o.planId.equals(plan.id)||!o.product.equals(r.flip().id())||o.filled<=0)continue;
                 if(o.buy)r.archivePurchase(o);
                 else r.archivedSold+=o.filled;
+                plan.revision++;
             }
             store.clearHistory(profile,JSON.toJson(settings.afk.saved));
             rows.removeIf(o->!o.open());
@@ -822,8 +843,8 @@ final class OrderTracker implements AutoCloseable {
             else if(o.continuous)linkSale(o);
         }
         if(!o.planId.isEmpty()){
-            if(o.buy)sync(o,now);
-            else if(full)checkSold(o,now);
+            sync(o,now);
+            if(!o.buy&&full)checkSold(o,now);
         }
         log(o,now,text,input);
         advice.remove(o.id);refresh=true;
@@ -849,7 +870,7 @@ final class OrderTracker implements AutoCloseable {
         }
     }
     private void autoLink(Order o){
-        if(o.price<=0)return;
+        if(o.price<=0||!o.historicalPlanId.isEmpty())return;
         AfkBook.Plan candidate=null;
         AfkBook.Position slot=null;
         for(var p:settings.afk.saved){
@@ -863,7 +884,7 @@ final class OrderTracker implements AutoCloseable {
         if(candidate!=null)attach(o,candidate,slot);
     }
     boolean link(Order o,AfkBook.Plan plan){
-        if(!observing()||!rows.contains(o)||!o.planId.isEmpty()||!settings.afk.saved.contains(plan))return false;
+        if(!observing()||!o.open()||!rows.contains(o)||!o.planId.isEmpty()||!settings.afk.saved.contains(plan))return false;
         if(queue!=null){
             if(queue.depth()>0||position(o,plan)==null)return false;
             String orderId=o.id,planId=plan.id;
@@ -895,14 +916,20 @@ final class OrderTracker implements AutoCloseable {
                 var f=r.flip();
                 if(!sale.product.isEmpty()?!sale.product.equals(f.id()):!key(sale.item).equals(key(f.name())))continue;
                 if(Math.abs(sale.cost-r.paid)>.001)continue;
-                long claimed=r.confirmedClaims()+rows.stream().filter(v->v.buy&&!v.state.equals("FLIPPED")&&v.planId.equals(p.id)&&v.product.equals(f.id()))
-                        .mapToLong(v->Math.max(0,v.claimed)).sum();
-                if(claimed-sold(p,r,true)<sale.quantity)continue;
+                if(availableForSale(p,r)<sale.quantity)continue;
                 if(candidate!=null)return;
                 candidate=p;product=f.id();
             }
         }
         if(candidate!=null){sale.planId=candidate.id;sale.portfolio=candidate.options.name;sale.product=product;}
+    }
+    long availableForSale(AfkBook.Plan p,AfkBook.Position r){
+        // A Flip goes straight into its own Sell Offer. Count both legs so that
+        // this offer cannot consume ordinary claims from a different purchase.
+        long supplied=r.confirmedClaims()+r.archivedFlipped+rows.stream().filter(v->v.buy
+                &&v.planId.equals(p.id)&&v.product.equals(r.flip().id()))
+                .mapToLong(v->v.state.equals("FLIPPED")?v.filled:v.knownClaims()).sum();
+        return Math.max(0,supplied-sold(p,r,true));
     }
     private void checkSold(Order sale,long now){
         for(var p:settings.afk.saved)if(p.id.equals(sale.planId)&&p.status!=AfkBook.Status.DONE&&
@@ -911,6 +938,7 @@ final class OrderTracker implements AutoCloseable {
     }
     private void sync(Order o,long now){
         for(var plan:settings.afk.saved)if(plan.id.equals(o.planId)){
+            plan.revision++;
             for(var r:plan.rows)if(r.flip().id().equals(o.product)){
                 long total=r.archivedBought,booked=total;double paid=r.archivedCost;boolean uncertain=false;
                 for(var v:rows)if(v.buy&&v.planId.equals(plan.id)&&v.product.equals(o.product)){
@@ -919,7 +947,7 @@ final class OrderTracker implements AutoCloseable {
                     total+=v.filled;paid+=v.filled*v.price;
                 }
                 r.booked=(int)Math.min(booked,r.flip().quantity());
-                if(!uncertain && total<=r.flip().quantity() && total>=r.filled){
+                if(!uncertain && total<=r.flip().quantity()){
                     boolean changed=total!=r.filled;
                     r.filled=(int)total;
                     if(total>0)r.paid=paid/total;

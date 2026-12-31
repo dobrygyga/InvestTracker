@@ -18,7 +18,7 @@ public final class OrderTrackerTest {
         return OrderParser.row("Your Bazaar Orders","BUY Coal",List.of("Order amount: 1,000x",
                 "Filled: 400/1k (40%)","Price per unit: 4 coins","You have 300 items to claim!"),slot,"Alex");
     }
-    private static AfkBook.Plan plan(String name){
+    static AfkBook.Plan plan(String name){
         var c=new AfkBook.Config();
         c.name=name;c.slots=1;c.wallet=false;
         var flip=new Bazaar.Flip("COAL","Coal",4,5,1000,937.5,23.44,100000,15,55,"Средняя",10,0,100000,100000);
@@ -388,6 +388,70 @@ public final class OrderTrackerTest {
         assert t.ready()&&t.pendingCount()==0&&t.orders().size()==1;
         t.disconnect();
     }
+    private static void protectedPlans(OrderTracker t,Settings settings,Session session){
+        t.connect("afktest");t.detect("papaya",true);
+        var book=settings.afk;
+        var p=plan("Утро");assert book.save(p);
+        var replacement=plan("Пересборка");replacement.id=p.id;replacement.origin=book.origin(p,true);
+        assert book.save(replacement);
+        var stale=plan("Старый расчёт");stale.id=p.id;stale.origin=book.origin(replacement,true);
+        t.message(BUY,NOW);
+        var order=t.orders().getFirst();
+        assert order.planId.equals(p.id)&&!book.matches(stale.origin);
+        var stage=book.edit(replacement);stage.status=AfkBook.Status.PLANNED;
+        assert book.save(stage)&&stage.unplaced()==0;
+        assert !book.canRebuild(stage)&&!book.save(stale);
+        stale.origin=book.origin(stage,true);
+        assert !book.save(stale);
+        var review=book.edit(stage);review.rows.getFirst().manual(900,5,NOW);
+        t.receive("[Bazaar] Claimed 100x Coal worth 400 coins bought for 4 each!",NOW+500,.0125);
+        assert !book.save(review)&&stage.rows.getFirst().filled==100&&stage.rows.getFirst().manualFilled==null;
+        var next=book.edit(stage);next.rows.getFirst().manual(900,5,NOW+600);
+        assert book.save(next)&&next.rows.getFirst().displayFill()==100;
+        assert t.availableForSale(next,next.rows.getFirst())==100;
+        assert book.delete(next)&&order.open()&&order.planId.isEmpty()&&order.historicalPlanId.equals(p.id);
+        t.reload();order=t.orders().getFirst();
+        assert order.open()&&order.historicalPlanId.equals(p.id)&&book.saved.isEmpty();
+        var other=plan("Новый");assert book.save(other)&&t.link(order,other);
+        assert other.rows.getFirst().filled==100&&session.unitCost("Coal",100)==4;
+        var draft=book.edit(other);
+        t.detect("melon",true);
+        assert !book.save(draft)&&book.saved.isEmpty();
+        t.detect("papaya",true);
+        assert !book.save(draft)&&book.saved.getFirst().rows.getFirst().filled==100;
+        assert t.orders().getFirst().historicalPlanId.equals(p.id)&&t.store.count(t.profile,"transactions")==1;
+    }
+    private static void reserves(OrderTracker t,Settings settings,Session session){
+        t.detect("lime",true);
+        var book=settings.afk;
+        var p=plan("Два ордера");assert book.save(p);
+        t.message("[Bazaar] Buy Order Setup! 300x Coal for 1,200 coins.",NOW);
+        t.message("[Bazaar] Your Buy Order for 300x Coal was filled!",NOW+100);
+        t.receive("[Bazaar] Claimed 100x Coal worth 400 coins bought for 4 each!",NOW+500,.0125);
+        t.message("[Bazaar] Buy Order Setup! 700x Coal for 2,800 coins.",NOW+1000);
+        assert book.used()==2&&p.unplaced()==0;
+        t.message("[Bazaar] Cancelled! Refunded 2,800 coins from cancelling Buy Order!",NOW+1500);
+        assert p.rows.getFirst().filled==300&&p.unplaced()==2800&&book.used()==1;
+        assert t.availableForSale(p,p.rows.getFirst())==100;
+        t.message("[Bazaar] Sell Offer Setup! 60x Coal for 300 coins.",NOW+2000);
+        assert t.availableForSale(p,p.rows.getFirst())==40&&book.used()==2;
+        assert t.clearHistory();t.reload();p=book.saved.getFirst();
+        assert t.availableForSale(p,p.rows.getFirst())==40&&book.used()==2&&p.unplaced()==2800;
+        // The plan keeps its reservations. After reconnect the HUD awaits fresh slot evidence.
+        assert session.unitCost("Coal",100)==4&&t.slots()==0;
+        assert t.orders().size()==2&&t.orders().stream().allMatch(o->o.state.equals("UNKNOWN"));
+        t.detect("mixed",true);
+        p=plan("Flip и обычная выдача");assert book.save(p);
+        t.message("[Bazaar] Buy Order Setup! 300x Coal for 1,200 coins.",NOW);
+        t.receive("[Bazaar] Claimed 300x Coal worth 1,200 coins bought for 4 each!",NOW+500,.0125);
+        t.message("[Bazaar] Buy Order Setup! 700x Coal for 2,800 coins.",NOW+1000);
+        t.message("[Bazaar] Your Buy Order for 700x Coal was filled!",NOW+1500);
+        t.message("[Bazaar] Order Flipped! 700x Coal for 650 coins of total expected profit.",NOW+2000);
+        assert t.orders().getFirst().reserved()&&t.availableForSale(p,p.rows.getFirst())==300;
+        assert t.clearHistory();t.reload();p=book.saved.getFirst();
+        assert p.rows.getFirst().confirmedClaims()==300&&p.rows.getFirst().archivedFlipped==700;
+        assert t.availableForSale(p,p.rows.getFirst())==300;
+    }
     public static void main(String[] args) throws Exception {
         Path root=Files.createTempDirectory("investtracker-ledger-");
         var market=new Market();
@@ -407,6 +471,8 @@ public final class OrderTrackerTest {
                 splitPortfolio(t,settings,session);
                 directFlip(t,session);
                 inventory(t,session);
+                protectedPlans(t,settings,session);
+                reserves(t,settings,session);
             }
             settings=new Settings(null);
             session=new Session();

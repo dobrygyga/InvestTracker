@@ -127,10 +127,10 @@ final class LedgerQueue implements AutoCloseable {
         if(!accepted)client.error="Очередь заполнена • подтверди профиль для сверки";
         return accepted;
     }
-    boolean plans(List<AfkBook.Plan> plans){
+    boolean plan(AfkBook.Plan plan,long expected,boolean rebuild,boolean delete){
         if(!client.observing()||depth()!=0)return false;
-        String json=OrderTracker.JSON.toJson(plans);
-        return change(w->w.replacePlans(json));
+        var snapshot=plan.copy();
+        return change(w->w.applyPlan(snapshot.copy(),expected,rebuild,delete));
     }
     <T> CompletableFuture<T> read(Function<OrderStore,T> action){
         var future=new CompletableFuture<T>();

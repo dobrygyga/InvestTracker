@@ -20,30 +20,46 @@ final class AfkBook {
     Config config=new Config();
     long purse=-1;
     boolean readError,importPending;
-    java.util.function.Predicate<List<Plan>> enqueue;
+    OrderTracker tracker;
+    // A new profile load (including restore to the same profile) invalidates all editors.
+    private Object scope=new Object();
+    private Plan submitted;
+    record Origin(Object scope,String id,long revision,boolean rebuild){}
+    boolean sameProfile(Origin base){return scope==base.scope();}
+    Origin origin(Plan p,boolean rebuild){
+        if(p!=null&&p.origin!=null)return p.origin;
+        if(p!=null&&!saved.contains(p))return new Origin(null,p.id,p.revision,rebuild);
+        return new Origin(scope,p==null?null:p.id,p==null?-1:p.revision,rebuild);
+    }
+    Plan find(String id){return saved.stream().filter(p->p.id.equals(id)).findFirst().orElse(null);}
+    boolean matches(Origin base){
+        if(base.scope()!=scope||readError)return false;
+        Plan p=find(base.id());
+        return base.revision()<0?p==null:p!=null&&p.revision==base.revision()&&(!base.rebuild()||canRebuild(p));
+    }
+    boolean canRebuild(Plan plan){
+        return plan.status==Status.PLANNED&&plan.rows.stream().noneMatch(r->r.displayFill()>0||r.archivedBought>0)
+                &&(tracker==null||tracker.linked(plan.id)==null);
+    }
+    Plan edit(Plan plan){
+        Plan draft=plan.copy();
+        draft.origin=origin(plan,false);
+        return draft;
+    }
     void copyFrom(AfkBook source,boolean opening){
         file=source.file;
         store=source.store;profile=source.profile;readError=source.readError;importPending=source.importPending;
         String selected=current==null?null:current.id;
         boolean wasSaved=saved.contains(current);
         saved.clear();
-        for(Plan p:source.saved){
-            Plan q=new Plan(p.options,p.started,p.stamp,p.funds,p.tax,List.of());
-            q.id=p.id;q.status=p.status;
-            for(Position r:p.rows){
-                Position s=new Position(r.pick);
-                s.locked=r.locked;s.filled=r.filled;s.booked=r.booked;s.paid=r.paid;
-                s.archivedBought=r.archivedBought;s.archivedSold=r.archivedSold;s.archivedCost=r.archivedCost;
-                s.archivedClaimed=r.archivedClaimed;s.archivedClaimedMinimum=r.archivedClaimedMinimum;
-                q.rows.add(s);
-            }
-            saved.add(q);
-        }
+        for(Plan p:source.saved)saved.add(p.copy());
+        if(opening)scope=new Object();
         if(opening)select(saved.isEmpty()?null:saved.getFirst());
         else if(selected!=null){
             Plan replacement=saved.stream().filter(p->p.id.equals(selected)).findFirst().orElse(null);
-            if(wasSaved||replacement!=null)current=replacement;
+            if(wasSaved||current==submitted)current=replacement;
         }
+        submitted=null;
     }
     int view;
 
@@ -78,13 +94,22 @@ final class AfkBook {
         final Pick pick;
         boolean locked;
         int filled=-1; // Unchecked differs from an explicitly empty order.
-        int booked=-1,archivedBought,archivedSold;
+        Integer manualFilled;
+        double manualPaid;
+        long manualAt;
+        int displayFill(){return filled>=0||manualFilled==null?filled:manualFilled;}
+        double displayPaid(){return filled>=0||manualFilled==null?paid:manualPaid;}
+        void manual(int quantity,double price,long now){
+            manualFilled=quantity;manualPaid=price;manualAt=now;
+        }
+        int booked=-1,archivedBought,archivedSold,archivedFlipped;
         // A missing v1 claim count is unknown. New evidence still raises the lower bound.
         Integer archivedClaimed;
         int archivedClaimedMinimum;
         int confirmedClaims(){return archivedClaimed==null?archivedClaimedMinimum:archivedClaimed;}
         void archivePurchase(OrderTracker.Order order){
             int received=order.state.equals("FLIPPED")?0:order.knownClaims();
+            if(order.state.equals("FLIPPED"))archivedFlipped+=order.filled;
             if(archivedBought==0)archivedClaimed=0;
             if(archivedClaimed!=null && order.claimed>=0)archivedClaimed+=received;
             else{
@@ -111,7 +136,10 @@ final class AfkBook {
                     && f.minMinutes()>=0&&f.maxMinutes()>=f.minMinutes()&&pick.score()>=0&&pick.score()<=100
                     && booked>=-1&&booked<=f.quantity()&&archivedBought>=0&&archivedBought<=f.quantity()
                     && archivedSold>=0&&archivedSold<=f.quantity()&&archivedCost>=0&&Double.isFinite(archivedCost)
-                    && archivedClaimedMinimum>=0&&archivedClaimedMinimum<=confirmedClaims()&&confirmedClaims()<=archivedBought
+                    && archivedClaimedMinimum>=0&&archivedClaimedMinimum<=confirmedClaims()
+                    && archivedFlipped>=0&&confirmedClaims()<=archivedBought-archivedFlipped
+                    && (manualFilled==null||manualFilled>=-1&&manualFilled<=f.quantity()&&manualAt>0
+                        &&manualPaid>0&&manualPaid<=500_000_000)
                     && filled>=-1 && filled<=f.quantity() && paid>0 && paid<=500_000_000;
         }
     }
@@ -120,6 +148,8 @@ final class AfkBook {
         String id=UUID.randomUUID().toString();
         Config options;
         long started, stamp, funds;
+        long revision;
+        transient Origin origin;
         double tax;
         Status status=Status.PLANNED;
         List<Position> rows=new ArrayList<>();
@@ -128,17 +158,30 @@ final class AfkBook {
             options=c.copy();started=start;this.stamp=stamp;this.funds=funds;this.tax=tax;
             for(Pick pick:picks)rows.add(new Position(pick));
         }
+        Plan copy(){
+            Plan q=new Plan(options,started,stamp,funds,tax,List.of());
+            q.id=id;q.status=status;q.revision=revision;
+            for(Position r:rows){
+                Position s=new Position(r.pick);
+                s.locked=r.locked;s.filled=r.filled;s.booked=r.booked;s.paid=r.paid;
+                s.manualFilled=r.manualFilled;s.manualAt=r.manualAt;s.manualPaid=r.manualPaid;
+                s.archivedBought=r.archivedBought;s.archivedSold=r.archivedSold;s.archivedCost=r.archivedCost;
+                s.archivedFlipped=r.archivedFlipped;
+                s.archivedClaimed=r.archivedClaimed;s.archivedClaimedMinimum=r.archivedClaimedMinimum;
+                q.rows.add(s);
+            }
+            return q;
+        }
         double cost(){return rows.stream().mapToDouble(Position::cost).sum();}
         double unplaced(){
-            if(status==Status.PLANNED)return cost();
-            if(status!=Status.BUYING||rows.stream().noneMatch(r->r.booked>=0))return 0;
+            if(status==Status.SELLING||status==Status.DONE)return 0;
             return rows.stream().mapToDouble(r->r.flip().buy()*Math.max(0,r.flip().quantity()-
                     Math.max(0,Math.max(r.booked,r.filled)))).sum();
         }
         double potential(){return rows.stream().mapToDouble(r->r.flip().profit()).sum();}
         int slots(){return status==Status.DONE?0:rows.size();}
         boolean valid(){
-            return id!=null && !id.isBlank() && options.valid() && status!=null && started>0 && stamp>0
+            return id!=null && !id.isBlank() && revision>=0 && options.valid() && status!=null && started>0 && stamp>0
                     && tax>=0 && tax<1 && funds>0 && funds<=LIMIT && !rows.isEmpty()
                     && rows.size()<=options.slots && rows.stream().allMatch(Position::valid)
                     && cost()<=funds+.001;
@@ -167,6 +210,7 @@ final class AfkBook {
         }catch(RuntimeException e){install(null,scope,false,null);}
     }
     void install(OrderStore database,String scope,boolean identified,List<Plan> plans){
+        this.scope=new Object();
         saved.clear();select(null);view=0;readError=database==null;importPending=false;purse=-1;
         store=database;profile=scope;
         if(database==null)return;
@@ -184,7 +228,7 @@ final class AfkBook {
         }catch(RuntimeException e){saved.clear();select(null);readError=true;}
     }
 
-    boolean sync(){return write(new ArrayList<>(saved));}
+    boolean sync(){return (tracker==null||!tracker.async())&&write(new ArrayList<>(saved));}
 
     private void importLegacy(){
         var legacy=new AfkBook(file);
@@ -222,10 +266,20 @@ final class AfkBook {
         }
     }
 
-    int used(){return saved.stream().mapToInt(Plan::slots).sum();}
+    int slots(Plan p){
+        if(tracker==null)return p.slots();
+        int count=0;
+        for(var r:p.rows){
+            int open=0;
+            for(var o:tracker.orders())if(o.open()&&o.planId.equals(p.id)&&o.product.equals(r.flip().id()))open++;
+            count+=Math.max(p.status==Status.DONE?0:1,open);
+        }
+        return count;
+    }
+    int used(){return saved.stream().mapToInt(this::slots).sum();}
     int free(int level){
         return Math.max(0,14+7*level-used()+(current==null?0:saved.stream()
-                .filter(p->p.id.equals(current.id)).mapToInt(Plan::slots).sum()));
+                .filter(p->p.id.equals(current.id)).mapToInt(this::slots).sum()));
     }
     long available(){
         if(!config.wallet)return config.limit;
@@ -238,21 +292,46 @@ final class AfkBook {
     long budget(){return Math.max(0,available())*(100-config.reserve)/100;}
 
     boolean save(Plan plan){
-        List<Plan> next=new ArrayList<>(saved);
-        next.removeIf(p->p.id.equals(plan.id));
-        next.addFirst(plan);
-        return write(next);
+        Origin base=plan.origin;
+        if(base==null){
+            if(plan.revision!=0||find(plan.id)!=null)return false;
+            base=new Origin(scope,plan.id,-1,true);
+        }
+        if(!matches(base)||!plan.id.equals(base.id())||!plan.valid())return false;
+        return change(plan,base.revision(),base.rebuild(),false);
     }
     boolean delete(Plan plan){
+        return saved.contains(plan)&&change(plan,plan.revision,false,true);
+    }
+    private boolean change(Plan plan,long expected,boolean rebuild,boolean delete){
+        if(tracker!=null&&tracker.async()){
+            if(!tracker.queue.plan(plan,expected,rebuild,delete))return false;
+            submitted=current!=null&&plan.id.equals(current.id)?current:null;
+            return true;
+        }
+        return apply(plan,expected,rebuild,delete);
+    }
+    // Run on the SQLite worker against its latest committed state, or synchronously in standalone mode.
+    boolean apply(Plan plan,long expected,boolean rebuild,boolean delete){
+        Plan old=find(plan.id);
+        if(readError||(old==null?-1:old.revision)!=expected||delete&&old==null
+                ||rebuild&&old!=null&&!canRebuild(old))return false;
         List<Plan> next=new ArrayList<>(saved);
-        next.removeIf(p->p.id.equals(plan.id));
-        if(!write(next))return false;
-        if(current!=null && current.id.equals(plan.id))select(null);
+        next.remove(old);
+        if(!delete){
+            plan.revision=Math.max(0,expected)+1;
+            next.addFirst(plan);
+        }
+        if(store!=null&&tracker!=null){
+            if(!tracker.persistPlans(next,delete?plan.id:null))return false;
+            saved.clear();saved.addAll(next);
+        }else if(!write(next))return false;
+        if(!delete)plan.origin=null;
+        if(current!=null&&current.id.equals(plan.id))select(delete?null:plan);
         return true;
     }
     private boolean write(List<Plan> next){
         if(readError)return false;
-        if(enqueue!=null)return enqueue.test(next);
         try{
             if(store!=null){
                 store.put(new OrderStore.Row(profile,"portfolios","plans",System.currentTimeMillis(),JSON.toJson(next)));

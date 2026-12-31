@@ -86,6 +86,15 @@ public final class LedgerQueueTest {
         assert session.stock().isEmpty()&&t.store.count(A,"transactions")==2;
         var clear=t.queue.service(CLEAR,null);idle();clear.join();
         assert t.store.count(B,"transactions")==0&&t.store.count(A,"transactions")==2;
+        var book=settings.afk;
+        var plan=OrderTrackerTest.plan("Очередь");
+        assert book.save(plan)&&book.saved.isEmpty();idle();
+        var draft=book.edit(book.saved.getFirst());
+        buy(2100);assert !book.save(draft);idle();
+        assert !book.save(draft)&&t.orders().getFirst().planId.equals(plan.id);
+        assert book.delete(book.saved.getFirst());idle();
+        assert book.saved.isEmpty()&&t.orders().getFirst().historicalPlanId.equals(plan.id);
+        assert t.store.loadProfile(B).orders.getFirst().planId.isEmpty();
         t.detect("apple",true);idle();
         t.receive("[Bazaar] Bought 1x Gold for 5 coins!",NOW+2500,.0125);
         t.receive("[Bazaar] Bought 2x Iron for 6 coins!",NOW+2800,.0125);
