@@ -193,11 +193,13 @@ final class Dashboard {
         if(tab==AFK){
             titles[0]=s.afk.config.wallet?"Кошелёк":"Лимит вручную";
             values[0]=s.afk.config.wallet?(s.afk.purse<0?"—":money(s.afk.purse)):money(s.afk.config.limit);
-            titles[2]="Слоты в планах";
+            titles[2]="Резерв планов";
             values[2]=s.afk.used()+" / "+(14+7*s.level);
         }else if(tab==ORDERS||tab==ANALYTICS){
             titles[0]="Кошелёк";values[0]=s.afk.purse<0?"—":money(s.afk.purse);
-            titles[2]="Занято слотов";values[2]=orders.slots()+" / "+(14+7*s.level);
+            var slots=orders.slotCounts();
+            titles[2]=slots.unknown()>0?"Занято · сверить "+slots.unknown():"Занято слотов";
+            values[2]=slots.occupied()+" / "+(14+7*s.level);
         }
         for(int i=0;i<4;i++){
             int x=302+i*289;

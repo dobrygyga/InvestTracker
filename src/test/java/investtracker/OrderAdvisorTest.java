@@ -31,9 +31,41 @@ public final class OrderAdvisorTest {
     }
 
     private static void equal(double a,double b){assert Math.abs(a-b)<.00001:a+" vs "+b;}
+    private static void ownership(){
+        var sale=order(false,1310,100,0);
+        var mine=order(true,1205,100,0);mine.state="UNKNOWN";
+        var raw=market();
+        var bids=raw.getAsJsonObject("products").getAsJsonObject("COAL").getAsJsonArray("sell_summary");
+        bids.get(0).getAsJsonObject().addProperty("amount",100);
+        var lower=bids.remove(1);
+        var alt=new Bazaar.Flip("IRON","Iron",1,2,100,100,100,1e9,1,3,"Высокая",0,0,500,500);
+        for(int owned:new int[]{100,40}){
+            mine.quantity=owned;
+            var a=OrderAdvisor.evaluate(sale,raw,TAX,List.of(mine),List.of(alt),NOW);
+            assert Double.isNaN(a.cancel())&&!a.recommendation().startsWith("Продать сразу");
+        }
+        sale.quantity=60;
+        equal(OrderAdvisor.evaluate(sale,raw,TAX,List.of(mine),List.of(),NOW).cancel(),60*(1205*(1-TAX)-1100));
+        sale.quantity=100;bids.add(lower);
+        double mixed=(60*1205+40*1200)*(1-TAX)-110000;
+        equal(OrderAdvisor.evaluate(sale,raw,TAX,List.of(mine),List.of(),NOW).cancel(),mixed);
+        var live=order(true,1205,30,10);
+        equal(OrderAdvisor.evaluate(sale,raw,TAX,List.of(mine,live),List.of(),NOW).cancel(),
+                (40*1205+60*1200)*(1-TAX)-110000);
+        mine.state="CANCELLED";mine.updated=NOW+1;
+        equal(OrderAdvisor.evaluate(sale,raw,TAX,List.of(mine),List.of(),NOW+1).cancel(),mixed);
+        raw.addProperty("lastUpdated",NOW+2);
+        equal(OrderAdvisor.evaluate(sale,raw,TAX,List.of(mine),List.of(),NOW+2).cancel(),100*(1205*(1-TAX)-1100));
+    }
     public static void main(String[] args){
+        ownership();
         var buy=order(true,1200,10000,4500);
         var raw=market();
+        for(boolean purchase:List.of(true,false)){
+            var partial=order(purchase,purchase?1200:1310,1000,400);
+            var estimate=OrderAdvisor.evaluate(partial,raw,TAX,List.of(),List.of(),NOW);
+            equal(estimate.replace()-estimate.keep(),600*(estimate.suggested()-partial.price)*(purchase?-1:1-TAX));
+        }
         var alt=new Bazaar.Flip("IRON","Iron",1000,1100,5000,425000,8.5,400000,
                 12,55,"Средняя",12,0,100000,100000);
         var a=OrderAdvisor.evaluate(buy,raw,TAX,List.of(),List.of(alt),NOW);
@@ -75,6 +107,10 @@ public final class OrderAdvisorTest {
         var unadjusted=OrderAdvisor.evaluate(buy,raw,TAX,history,List.of(),NOW);
         assert unadjusted.minutes()==a.minutes();
         history.get(4).exact=true;
+        history.get(4).buy=false;
+        assert OrderAdvisor.evaluate(buy,raw,TAX,history,List.of(),NOW).minutes()==a.minutes();
+        history.get(4).buy=true;
+        history.get(4).state="UNKNOWN";
         var adjusted=OrderAdvisor.evaluate(buy,raw,TAX,history,List.of(),NOW);
         assert adjusted.minutes()>a.minutes() && adjusted.faster()>a.faster();
         history.get(4).product="IRON";

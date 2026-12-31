@@ -64,14 +64,13 @@ final class Hud {
         if(s.total()>0)p.box(20,y+87,(int)(360d*s.done()/s.total()),8,4,ACC);
     }
     private static void orders(Paint p,OrderTracker tracker,int maxSlots,Session.Snapshot s){
-        int slots=0,ready=0,outbid=0,unknown=0;
+        var counts=tracker.slotCounts();
+        int slots=counts.occupied(),unknown=counts.unknown(),ready=0,outbid=0;
         long now=System.currentTimeMillis();
         boolean incomplete=false;
         OrderTracker.Order latest=null;
-        for(var row:tracker.orders()){
-            if("UNKNOWN".equals(row.state))unknown++;
+        for(var row:tracker.openOrders()){
             if(!row.active())continue;
-            slots++;
             if("FILLED".equals(row.state))ready++;
             if("ACTIVE".equals(row.state)){
                 if(tracker.advice(row,now)==null)incomplete=true;

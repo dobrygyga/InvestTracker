@@ -122,6 +122,7 @@ final class OrderStore implements AutoCloseable {
         }catch(SQLException e){throw failure(e);}
     }
     List<Row> list(String profile,String type){return list(profile,type,Integer.MAX_VALUE);}
+    static final int EVENT_WINDOW=5000;
     // A single SELECT gives all panels the same SQLite snapshot. The limits apply only
     // to the display history, never to orders, portfolios or the stock ledger.
     synchronized OrderRecords.Profile loadProfile(String profile){
@@ -131,13 +132,14 @@ final class OrderStore implements AutoCloseable {
                   OR rowid=(SELECT rowid FROM records WHERE profile=?1 AND type='sessions' ORDER BY rowid DESC LIMIT 1)
                   OR rowid IN (SELECT rowid FROM records WHERE profile=?1 AND type='transactions' ORDER BY rowid DESC LIMIT 200)
                   OR rowid IN (SELECT rowid FROM records WHERE profile=?1 AND type='events'
-                               ORDER BY time DESC,rowid DESC LIMIT 5000)
+                               ORDER BY time DESC,rowid DESC LIMIT ?2)
                   OR rowid IN (SELECT rowid FROM records WHERE profile=?1 AND type='notifications'
                                ORDER BY time DESC,rowid DESC LIMIT 300))
                 ORDER BY CASE type WHEN 'portfolios' THEN 0 WHEN 'orders' THEN 1 ELSE 2 END,
                          time DESC,rowid DESC
                 """)){
             p.setString(1,profile);
+            p.setInt(2,EVENT_WINDOW);
             try(ResultSet rs=p.executeQuery()){return OrderRecords.profile(rs);}
         }catch(SQLException e){throw failure(e);}
     }

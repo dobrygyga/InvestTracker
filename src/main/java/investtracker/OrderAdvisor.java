@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.HashMap;
 import static java.lang.Double.NaN;
 import static java.lang.Double.isFinite;
 import investtracker.OrderTracker.Advice;
@@ -32,21 +33,21 @@ final class OrderAdvisor {
                     (o.buy?own>=ask.ticks():own<=bid.ticks())){
                 return new Advice(best,NaN,NaN,NaN,NaN,NaN,0,0,NaN,UNKNOWN);
             }
-            return compare(o,product,bid,ask,own,tax,history==null?List.of():history,alternatives,now);
+            return compare(o,product,bid,ask,own,tax,history==null?List.of():history,alternatives,now,stamp);
         }catch(IllegalStateException | ClassCastException | NumberFormatException | UnsupportedOperationException malformed){
             return null;
         }
     }
 
     private static Advice compare(Order o,JsonObject product,Bazaar.Side bid,Bazaar.Side ask,long own,
-                                  double tax,List<Order> history,List<Bazaar.Flip> alternatives,long now){
+                                  double tax,List<Order> history,List<Bazaar.Flip> alternatives,long now,long stamp){
         int left=o.quantity-o.filled;
         boolean outbid=o.buy?bid.ticks()>own:ask.ticks()<own;
         Bazaar.Side side=o.buy?bid:ask;
         boolean gap=ask.ticks()-bid.ticks()>1;
         long newTicks=outbid?side.ticks()+(gap?(o.buy?1:-1):0):own;
         double suggested=newTicks/10d;
-        if((o.buy?newTicks>5_000_000_000L:newTicks>Bazaar.MAX_OFFER_TICKS/left))suggested=NaN;
+        if(o.buy&&newTicks>5_000_000_000L||newTicks>Bazaar.MAX_OFFER_TICKS/left)suggested=NaN;
         // Only re-price the remaining quantity. The filled part keeps the original price.
         double sell=o.buy?(ask.ticks()-(ask.ticks()-Math.max(own,bid.ticks())>1?1:0))/10d:suggested;
         double keep=NaN,replace=NaN,cancel=NaN;
@@ -58,7 +59,7 @@ final class OrderAdvisor {
         }else if(isFinite(o.cost)&&o.cost>0){
             keep=o.quantity*(o.price*(1-tax)-o.cost);
             replace=keep+left*(suggested-o.price)*(1-tax);
-            double instant=liquidate(product.getAsJsonArray("sell_summary"),left,history,o.product);
+            double instant=liquidate(product.getAsJsonArray("sell_summary"),left,history,o,stamp);
             cancel=(o.filled*o.price+instant)*(1-tax)-o.quantity*o.cost;
         }
 
@@ -103,17 +104,33 @@ final class OrderAdvisor {
         return new Advice(side.ticks()/10d,suggested,sell,keep,replace,cancel,minutes,faster,opportunity,recommendation);
     }
 
-    // Exclude the player's own live buy orders from immediately executable bids.
-    private static double liquidate(JsonArray bids,int left,List<Order> history,String product){
+    // The public book has no owner IDs. Reserve each possible personal bid once.
+    // After cancellation a snapshot taken before the refund may still include it.
+    private static double liquidate(JsonArray bids,int left,List<Order> history,Order sale,long stamp){
+        var excluded=new HashMap<Long,Long>();
+        long unpriced=0;
+        for(var order:history){
+            if(!order.buy||!(order.open()||"CANCELLED".equals(order.state)&&stamp<=order.updated))continue;
+            if(order.product==null||order.product.isBlank()){
+                if(order.item==null||order.item.isBlank()||!order.item.equalsIgnoreCase(sale.item)
+                        &&!order.item.equalsIgnoreCase(Bazaar.displayName(sale.product)))continue;
+            }else if(!sale.product.equals(order.product))continue;
+            long outstanding=Math.max(0,order.quantity-Math.max(0,order.filled));
+            long price=Math.round(order.price*10);
+            if(price<=0||Math.abs(order.price*10-price)>.00001)unpriced+=outstanding;
+            else excluded.merge(price,outstanding,Long::sum);
+        }
         double revenue=0;
         for(var element:bids){
             JsonObject level=element.getAsJsonObject();
             long ticks=Math.round(level.get("pricePerUnit").getAsDouble()*10);
             long available=level.get("amount").getAsLong();
-            for(var order:history){
-                if(order.buy && order.active() && product.equals(order.product) && Math.round(order.price*10)==ticks)
-                    available=Math.max(0,available-(order.quantity-Math.max(0,order.filled)));
-            }
+            long own=excluded.getOrDefault(ticks,0L);
+            if(own>0)excluded.put(ticks,Math.max(0,own-available));
+            available=Math.max(0,available-own);
+            // Assign bids without a reliable price to the most valuable remaining depth.
+            long uncertain=Math.min(unpriced,available);
+            unpriced-=uncertain;available-=uncertain;
             int quantity=(int)Math.min(left,available);
             revenue+=quantity*(double)ticks/10;
             left-=quantity;
@@ -132,10 +149,8 @@ final class OrderAdvisor {
         if(!isFinite(model))return model;
         List<Double> samples=new ArrayList<>();
         for(Order sample:history){
-            if(sample==o || !sample.exact || sample.buy!=o.buy || !o.product.equals(sample.product)
-                    || sample.started<=0 || sample.completed<=sample.started || sample.completed>now
-                    || sample.filled!=sample.quantity || sample.quantity<o.quantity*.5 || sample.quantity>o.quantity*1.5
-                    || !("FILLED".equals(sample.state)||"CLAIMED".equals(sample.state)||"FLIPPED".equals(sample.state)))continue;
+            if(sample==o||!sample.timed(now)||sample.buy!=o.buy||!o.product.equals(sample.product)
+                    ||sample.quantity<o.quantity*.5||sample.quantity>o.quantity*1.5)continue;
             samples.add((sample.completed-sample.started)/60000d/sample.quantity);
         }
         int n=samples.size();

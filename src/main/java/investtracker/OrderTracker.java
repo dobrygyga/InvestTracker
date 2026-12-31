@@ -34,6 +34,12 @@ final class OrderTracker implements AutoCloseable {
         long started,updated,completed;
         boolean active(){return state.equals("ACTIVE")||state.equals("FILLED");}
         boolean open(){return active()||state.equals("UNKNOWN");}
+        // A reconnect invalidates slot occupancy, not a previously observed fill.
+        boolean executed(){
+            return quantity>0&&filled==quantity&&(state.equals("FILLED")||state.equals("CLAIMED")||
+                    state.equals("FLIPPED")||state.equals("UNKNOWN")&&completed>0);
+        }
+        boolean timed(long now){return executed()&&exact&&started>0&&completed>started&&completed<=now;}
         int knownClaims(){return Math.max(claimedMinimum,claimed);}
         void observeClaims(int total,long now){
             claims.observe(knownClaims(),total,now);
@@ -54,8 +60,35 @@ final class OrderTracker implements AutoCloseable {
     record Advice(double best,double suggested,double sell,double keep,double replace,double cancel,
                   int minutes,int faster,double opportunity,String recommendation){}
     static final Gson JSON=new Gson();
-    private final List<Order> rows=new ArrayList<>();
-    private final Map<String,List<Event>> history=new HashMap<>();
+    private List<Order> rows=new ArrayList<>();
+    private List<Journal> history=List.of();
+    private View view;
+    private Object revision=new Object();
+    Object revision(){return revision;}
+    record Slots(int occupied,int unknown){}
+    // Created on the SQLite worker. Every later mutation operates on a separate draft.
+    private record View(List<Order> open,List<Order> archive,Map<String,Order> byId,
+                        Map<String,String> products,Slots slots){}
+    private View indexOrders(){
+        var open=new ArrayList<Order>();
+        var closed=new ArrayList<Order>();
+        var byId=new HashMap<String,Order>();
+        var products=new TreeMap<String,String>(String.CASE_INSENSITIVE_ORDER);
+        int occupied=0,unknown=0;
+        for(var row:rows){
+            (row.open()?open:closed).add(row);
+            if(row.active())occupied++;
+            else if(row.open())unknown++;
+            byId.put(row.id,row);
+            products.putIfAbsent(row.product==null||row.product.isBlank()?row.item:row.product,row.item);
+        }
+        return new View(List.copyOf(open),List.copyOf(closed),Collections.unmodifiableMap(byId),
+                Collections.unmodifiableMap(products),new Slots(occupied,unknown));
+    }
+    OrderTracker prepared(){
+        view=indexOrders();
+        return this;
+    }
     private final Settings settings;
     private final Session session;
     private final Market market;
@@ -117,9 +150,15 @@ final class OrderTracker implements AutoCloseable {
         return next;
     }
     private void copyState(OrderTracker from,boolean opening){
-        rows.clear();
-        for(Order o:from.rows)rows.add(o.copy());
-        history.clear();history.putAll(from.history);
+        if(queue!=null){
+            rows=Collections.unmodifiableList(from.rows);
+            view=from.view;
+        }else{
+            rows=new ArrayList<>(from.rows.size());
+            for(Order o:from.rows)rows.add(o.copy());
+        }
+        history=from.history;
+        revision=from.revision;
         unresolved.clear();unresolved.addAll(from.unresolved);
         names=from.names;catalog=from.catalog;productsCount=from.productsCount;
         advice.clear();advice.putAll(from.advice);
@@ -212,11 +251,17 @@ final class OrderTracker implements AutoCloseable {
     }
     long generation(){return generation;}
     List<Order> orders(){return rows;}
-    List<Event> events(String id){return history.getOrDefault(id,List.of());}
-    int slots(){return (int)rows.stream().filter(Order::active).count();}
-    boolean watching(){return observing()&&rows.stream().anyMatch(o->o.state.equals("ACTIVE"));}
+    List<Order> openOrders(){return view==null?rows.stream().filter(Order::open).toList():view.open();}
+    List<Order> archive(){return view==null?rows.stream().filter(o->!o.open()).toList():view.archive();}
+    Order order(String id){return view==null?rows.stream().filter(o->o.id.equals(id)).findFirst().orElse(null):view.byId.get(id);}
+    Map<String,String> products(){return (view==null?indexOrders():view).products;}
+    List<Event> events(String id){return history.stream().filter(j->j.order.equals(id)).map(Journal::event).toList();}
+    boolean windowFull(){return history.size()==OrderStore.EVENT_WINDOW;}
+    Slots slotCounts(){return (view==null?indexOrders():view).slots;}
+    int slots(){return slotCounts().occupied();}
+    boolean watching(){return observing()&&openOrders().stream().anyMatch(o->o.state.equals("ACTIVE"));}
     Advice advice(Order o,long now){
-        if(!observing()||o.needsReview||!o.state.equals("ACTIVE")||lastPage==null||
+        if(!observing()||refresh||o.needsReview||!o.state.equals("ACTIVE")||lastPage==null||
                 lastPage!=market.bz.page||!lastPage.current(now,market.options(settings)))return null;
         return advice.get(o.id);
     }
@@ -303,7 +348,7 @@ final class OrderTracker implements AutoCloseable {
         loaded=null;
         session.onReset=null;session.onTrade=null;session.reset();
         runId=UUID.randomUUID().toString();
-        rows.clear();history.clear();unresolved.clear();advice.clear();lastPage=null;alerts.reset();
+        rows=new ArrayList<>();view=null;revision=new Object();history=List.of();unresolved.clear();advice.clear();lastPage=null;alerts.reset();
         settings.afk.install(null,profile,false,null);
         onProfileChange.run();
     }
@@ -354,7 +399,7 @@ final class OrderTracker implements AutoCloseable {
                 detach(o);
             }
         }
-        rows.addAll(data.orders);history.putAll(data.history);
+        rows.addAll(data.orders);history=List.copyOf(data.history);
         unresolved.addAll(data.unresolved);
         session.install(inventory);alerts.install(data);
         loaded=request;loading=false;
@@ -389,6 +434,7 @@ final class OrderTracker implements AutoCloseable {
     void put(String type,String id,long time,Object value){write(List.of(row(type,id,time,value)));}
     void write(List<OrderStore.Row> batch){
         if(!ready()||batch.stream().anyMatch(row->!profile.equals(row.profile())))return;
+        if(batch.stream().anyMatch(row->row.type().equals("orders")))revision=new Object();
         if(this.batch!=null){this.batch.addAll(batch);return;}
         if(queue!=null){queue.change(w->w.updateAlerts(batch));return;}
         try{store.putAll(batch);}
@@ -405,8 +451,8 @@ final class OrderTracker implements AutoCloseable {
                 plan.revision++;
             }
             store.clearHistory(profile,JSON.toJson(settings.afk.saved));
-            rows.removeIf(o->!o.open());
-            session.clearHistory();history.clear();unresolved.clear();alerts.clear();runId=UUID.randomUUID().toString();
+            rows.removeIf(o->!o.open());revision=new Object();refresh=true;
+            session.clearHistory();history=List.of();unresolved.clear();alerts.clear();runId=UUID.randomUUID().toString();
             refresh=true;
             return true;
         }catch(RuntimeException e){reload();error="Ошибка очистки • проверь резервную копию";return false;}
@@ -424,8 +470,18 @@ final class OrderTracker implements AutoCloseable {
     private void log(Order o,long now,String text,OrderParser.Event input){
         var entry=new Journal(o.id,new Event(now,text,input==null?null:o.source,
                 input==null?null:input.numbers(),input==null?null:input.moneyPrecision()));
-        var events=new ArrayList<>(events(o.id));
-        events.addFirst(entry.event);history.put(o.id,events);
+        // Same order as SQLite (time DESC, newest insertion first for ties).
+        int lo=0,hi=history.size();
+        while(lo<hi){
+            int mid=(lo+hi)>>>1;
+            if(history.get(mid).event.time()>now)lo=mid+1;else hi=mid;
+        }
+        if(lo<OrderStore.EVENT_WINDOW){
+            var recent=new ArrayList<Journal>(Math.min(OrderStore.EVENT_WINDOW+1,history.size()+1));
+            recent.addAll(history);recent.add(lo,entry);
+            if(recent.size()>OrderStore.EVENT_WINDOW)recent.removeLast();
+            history=Collections.unmodifiableList(recent);
+        }
         write(List.of(row("orders",o.id,o.updated,o),row("events",UUID.randomUUID().toString(),now,entry)));
     }
     private static String key(String text){
@@ -837,7 +893,7 @@ final class OrderTracker implements AutoCloseable {
         if((o.filled==o.quantity||!o.open())&&o.claims.pending.isEmpty()
                 &&!(o.reserved()&&o.state.equals("CANCELLED")))o.needsReview=false;
         if(o.needsReview)o.outbid=false;
-        boolean full=o.filled==o.quantity && o.completed==0;
+        boolean full=o.filled==o.quantity && o.completed==0&&!o.state.equals("CANCELLED");
         if(full)o.completed=now;
         if(o.open())o.state=o.filled==o.quantity?"FILLED":"ACTIVE";
         if(!o.active()||full){o.outbid=false;o.continuous=false;}
@@ -969,6 +1025,8 @@ final class OrderTracker implements AutoCloseable {
         var expected=market.options(settings);
         if(queue!=null){
             if(queue.depth()>0)return;
+            if(!refresh&&lastPage!=null&&lastPage==market.bz.page&&lastPage.current(now,expected)
+                    &&catalog==market.itemNames)return;
             queue.change(w->w.monitor(Math.max(now,System.currentTimeMillis()),expected));
             return;
         }

@@ -87,7 +87,7 @@ final class LedgerQueue implements AutoCloseable {
                 if(held.isEmpty())blocked.remove(key);
             }
             boolean failed=blocked.containsKey(key);
-            var result=committed;
+            var result=committed.prepared();
             return ()->{
                 if(!client.current(c))return;
                 if(failed)client.error=FAILED;
@@ -113,7 +113,7 @@ final class LedgerQueue implements AutoCloseable {
             if(committed!=null&&committed.current(c)&&!blocked.containsKey(key)){
                 try{
                     boolean plans=calculate(command);
-                    var result=committed;
+                    var result=committed.prepared();
                     return ()->client.display(c,result,false,plans);
                 }catch(RuntimeException failed){
                     System.err.println("InvestTracker SQLite: "+failed);
@@ -162,7 +162,7 @@ final class LedgerQueue implements AutoCloseable {
                     if(!next.importLegacy())throw new IllegalStateException();
                     committed=next;
                 }
-                var result=committed;
+                var result=restore?null:committed.prepared();
                 return ()->{
                     paused=false;
                     if(restore||!client.current(c))client.afterPause(restore);

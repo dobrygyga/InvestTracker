@@ -4,6 +4,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import static investtracker.Paint.*;
 import investtracker.OrderTracker.Order;
 import investtracker.OrderTracker.Advice;
@@ -18,11 +19,15 @@ final class OrderPanel {
     private long now;
     private int filter,listOffset,period=30;
     private String orderId,product;
+    private record Selection(Object revision,String product,int days,ZoneId zone,long minute){}
+    private Selection selection;
+    private CompletableFuture<Stats> computation;
     private boolean advisor,linking,choosing;
 
     OrderPanel(Dashboard ui){this.ui=ui;}
 
     void dismiss(){
+        selection=null;computation=null;
         orderId=product=null;
         filter=listOffset=0;
         advisor=linking=choosing=false;
@@ -40,13 +45,13 @@ final class OrderPanel {
     }
     void draw(Paint paint,long currentTime,boolean analytics){
         p=paint;now=currentTime;
-        List<Order> orders=ui.orders.orders();
         if(analytics){
-            if(choosing)picker(orders);else analytics(orders);
+            if(choosing)picker();else analytics(ui.orders.orders());
             return;
         }
         if(orderId!=null){
-            for(Order row:orders)if(orderId.equals(row.id)){
+            Order row=ui.orders.order(orderId);
+            if(row!=null){
                 if(linking)link(row);
                 else if(advisor)advisor(row);
                 else detail(row);
@@ -55,7 +60,7 @@ final class OrderPanel {
             dismiss();ui.offset=0;
             ui.message("Ордер больше не доступен в этом профиле");
         }
-        list(orders);
+        list(filter==5?ui.orders.archive():ui.orders.openOrders());
     }
 
     static String icon(Order row){
@@ -157,7 +162,7 @@ final class OrderPanel {
             ui.button(TABS[i],298+i*192,296,177,44,filter==i,()->{filter=idx;ui.offset=0;});
         }
         String term=ui.query.strip().toLowerCase(Locale.ROOT);
-        var shown=orders.stream().filter(row->matches(row,term)).toList();
+        var shown=(filter==0||filter==5)&&term.isEmpty()?orders:orders.stream().filter(row->matches(row,term)).toList();
         pages(shown.size(),5);
         int[] x={670,815,977,1175,1351};
         String[] names={"Тип","Моя цена","Рынок","Прогресс","Статус"};
@@ -184,7 +189,9 @@ final class OrderPanel {
             p.line(295,y+24,1442,y+24,LINE,1);
             ui.hit(288,y-24,1158,49,()->open(row.id));
         }
-        if(!orders.isEmpty())p.mid("Для точного заполнения открой Manage Orders",867,692,17,GRAY);
+        var counts=ui.orders.slotCounts();
+        p.mid("Занято "+counts.occupied()+"   ·   Сверить "+counts.unknown()+"   ·   Резерв планов "+ui.s.afk.used(),
+                867,692,17,GRAY);
     }
     private void detail(Order row){
         back();
@@ -194,7 +201,7 @@ final class OrderPanel {
         p.dot(908,251,7,tone(row));p.fit(status(row),926,251,19,tone(row),151);
         boolean linked=row.portfolio!=null&&!row.portfolio.isBlank();
         if(linked)p.label("Портфель «"+row.portfolio+"»",1431,251,19,FG,true,2,345);
-        else if(row.buy&&row.price>0)ui.button("Привязать к портфелю",1171,229,264,43,false,()->{linking=true;ui.offset=0;});
+        else if(row.open()&&row.buy&&row.price>0)ui.button("Привязать к портфелю",1171,229,264,43,false,()->{linking=true;ui.offset=0;});
 
         p.box(293,288,1147,85,12,BLOCK);
         p.text("Заполнение",313,310,17,GRAY);p.bold(amount(row),313,344,24,FG);
@@ -205,7 +212,7 @@ final class OrderPanel {
         p.line(298,424,1436,424,LINE,1);
         p.line(855,440,855,632,LINE,1);
         p.bold("Параметры ордера",300,452,23,FG);
-        p.bold("История ордера",884,452,23,FG);
+        p.bold(ui.orders.windowFull()?"Журнал · из последних 5 000":"История ордера",884,452,23,FG);
         var a=ui.orders.advice(row,now);
         int left=Math.max(0,row.quantity-row.filled);
         String[] labels={"Моя цена","Лучшая цена",row.buy?"Осталось купить":"Осталось продать",row.buy?"В резерве":"Закупка за штуку"};
@@ -228,7 +235,7 @@ final class OrderPanel {
         if(ui.offset>0)ui.button("‹",1323,435,44,33,false,()->ui.scroll(-4));
         if(ui.offset<ui.maximum)ui.button("›",1383,435,44,33,false,()->ui.scroll(4));
         int end=Math.min(events.size(),ui.offset+4);
-        if(events.isEmpty())p.text("Событий пока нет",885,498,18,GRAY);
+        if(events.isEmpty())p.text(ui.orders.windowFull()?"Старые события доступны в экспорте":"Событий пока нет",885,498,18,GRAY);
         for(int i=end-1;i>=ui.offset;i--){
             var event=events.get(i);
             int y=497+(end-1-i)*39;
@@ -318,7 +325,7 @@ final class OrderPanel {
                 row.filled>=0&&row.price>0?money(row.price*left):"—","Куплено",
                 row.filled<0?"—":number(row.filled),a.cancel());
         else scenario(2,"Продать сразу",key.startsWith("продать")||key.startsWith("отмен"),"Остаток",
-                row.filled<0?"—":number(left),"Ожидание","Сразу",a.cancel());
+                row.filled<0?"—":number(left),"Ожидание",Double.isFinite(a.cancel())?"Сразу":"Нет данных",a.cancel());
 
         p.fit(recommendation,301,595,20,ACC,530);
         if(a.minutes()>0&&a.faster()>0){
@@ -331,17 +338,17 @@ final class OrderPanel {
         }
         p.text("Упущенная прибыль ≈ "+(Double.isFinite(a.opportunity())?money(a.opportunity()):"—")
                 +"    •    Оценка альтернативного флипа по текущим ценам",301,632,18,GRAY);
-        p.text("Все изменения ордера выполняются вручную в Bazaar.",301,689,18,GRAY);
+        if(!row.buy&&row.cost>0&&!Double.isFinite(a.cancel()))
+            p.fit("Не хватает подтверждённой глубины для всего остатка. Проверь свои покупки в Manage Orders.",301,689,18,AMBER,1110);
+        else p.text("Перевыставление касается только остатка. Итог включает исполненную часть.",301,689,18,GRAY);
     }
 
-    private void picker(List<Order> orders){
+    private void picker(){
         back();p.bold("Выбор предмета",350,251,31,FG);search();
         ui.button("Все предметы",302,296,242,43,product==null,()->{product=null;escape();});
         String term=ui.query.strip().toLowerCase(Locale.ROOT);
-        var products=new TreeMap<String,String>(String.CASE_INSENSITIVE_ORDER);
-        for(var row:orders)if((row.item+" "+icon(row)).toLowerCase(Locale.ROOT).contains(term))
-            products.putIfAbsent(icon(row),row.item);
-        var list=new ArrayList<>(products.entrySet());
+        var list=new ArrayList<>(ui.orders.products().entrySet());
+        list.removeIf(entry->!(entry.getKey()+" "+entry.getValue()).toLowerCase(Locale.ROOT).contains(term));
         list.sort(Map.Entry.comparingByValue(String.CASE_INSENSITIVE_ORDER));
         pages(list.size(),6);
         if(list.isEmpty())p.mid("Нет предметов в истории",854,521,21,GRAY);
@@ -358,7 +365,9 @@ final class OrderPanel {
 
     // Group by local placement time. Unknown offline fill times count towards
     // completion totals only. An interval between observations is not a duration.
-    record Stats(int total,int filled,int cancelled,int samples,double[] median,double[][] hours){}
+    record Stats(int total,int filled,int cancelled,int samples,double[] median,double[][] hours){
+        double fillRate(){return filled+cancelled==0?Double.NaN:(double)filled/(filled+cancelled);}
+    }
     static Stats stats(List<Order> orders,String product,long now,int days,ZoneId zone){
         long from=days==0?0:now-days*86_400_000L;
         List<List<Long>> groups=new ArrayList<>();
@@ -370,9 +379,9 @@ final class OrderPanel {
             if(stamp<from||stamp>now)continue;
             total++;
             if("CANCELLED".equals(row.state)){cancelled++;continue;}
-            if(!("FILLED".equals(row.state)||"FLIPPED".equals(row.state)||"CLAIMED".equals(row.state)))continue;
+            if(!row.executed())continue;
             filled++;
-            if(!row.exact||row.filled!=row.quantity||row.started<=0||row.completed<=row.started||row.completed>now)continue;
+            if(!row.timed(now))continue;
             int side=row.buy?0:1;
             int hour=Instant.ofEpochMilli(row.started).atZone(zone).getHour();
             long elapsed=row.completed-row.started;
@@ -383,7 +392,7 @@ final class OrderPanel {
         for(int i=0;i<groups.size();i++){
             var group=groups.get(i);group.sort(null);
             int n=group.size();
-            double minutes=n==0?0:(group.get((n-1)/2)+group.get(n/2))/120000d;
+            double minutes=n==0?0:(group.get((n-1)/2).doubleValue()+group.get(n/2))/120000d;
             if(i<2)median[i]=minutes;
             else hours[i/2-1][i%2]=minutes;
         }
@@ -394,10 +403,7 @@ final class OrderPanel {
         return (n<1?"<1":number(Math.round(n*10)/10d))+" мин";
     }
     private void analytics(List<Order> orders){
-        String name="Все предметы";
-        if(product!=null){
-            for(var row:orders)if(product.equals(icon(row))){name=row.item;break;}
-        }
+        String name=product==null?"Все предметы":ui.orders.products().getOrDefault(product,product);
         p.bold("Скорость заполнения",300,251,31,FG);
         p.box(834,228,411,46,9,BLOCK);
         p.outline(834,228,411,46,9,ui.over(834,228,411,46)?ACC:LINE);
@@ -410,12 +416,23 @@ final class OrderPanel {
             ui.button(d==0?"Все":""+d,x,228,41,46,d==period,()->period=d);x+=46;
         }
         p.end(period==0?"Вся история":"Период в днях",1435,290,14,GRAY);
-        var stats=stats(orders,product,now,period,ZoneId.systemDefault());
-        int resolved=stats.filled+stats.cancelled;
+        var key=new Selection(ui.orders.revision(),product,period,ZoneId.systemDefault(),now/60000);
+        Stats stats;
+        if(ui.orders.async()){
+            // Committed rows remain immutable. A result belongs only to this profile revision and filter.
+            if(!key.equals(selection)){
+                selection=key;
+                long at=now;
+                computation=CompletableFuture.supplyAsync(()->stats(orders,key.product(),at,key.days(),key.zone()));
+            }
+            if(!computation.isDone()){p.mid("Считаю статистику…",855,470,21,GRAY);return;}
+            if(computation.isCompletedExceptionally()){p.mid("Статистика недоступна",855,470,21,AMBER);return;}
+            stats=computation.getNow(null);
+        }else stats=stats(orders,product,now,period,key.zone());
         p.box(295,308,1146,84,10,BLOCK);
         String[] titles={"Ордеров","Исполнено","Отменено","Доля исполнения"};
         String[] values={number(stats.total),number(stats.filled),number(stats.cancelled),
-                resolved>0?format("%.1f%%",100d*stats.filled/resolved):"—"};
+                Double.isFinite(stats.fillRate())?format("%.1f%%",100d*stats.fillRate()):"Нет данных"};
         int[] colors={FG,GREEN,RED,AMBER};
         for(int i=0;i<4;i++){
             int cx=437+i*287;

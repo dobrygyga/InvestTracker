@@ -62,7 +62,7 @@ final class OrderRecords {
     static final class Profile {
         List<AfkBook.Plan> plans; // null means no record, distinct from an explicitly empty list
         final List<OrderTracker.Order> orders=new ArrayList<>();
-        final Map<String,List<OrderTracker.Event>> history=new HashMap<>();
+        final List<OrderTracker.Journal> history=new ArrayList<>();
         final List<Session.Trade> stock=new ArrayList<>();
         final List<Alerts.Notice> notices=new ArrayList<>();
         final List<OrderTracker.Unresolved> unresolved=new ArrayList<>();
@@ -171,7 +171,7 @@ final class OrderRecords {
                     case "events" -> {
                         var j=read(obj,OrderTracker.Journal.class);
                         require(orders.contains(j.order())&&j.event().time()==time&&!j.event().text().isBlank());
-                        if(result!=null)result.history.computeIfAbsent(j.order(),k->new ArrayList<>()).add(j.event());
+                        if(result!=null)result.history.add(j);
                     }
                     case "notifications" -> {
                         var n=read(obj,Alerts.Notice.class);

@@ -283,9 +283,10 @@ final class AfkBook {
     int slots(Plan p){
         if(tracker==null)return p.slots();
         int count=0;
+        var currentOrders=tracker.openOrders();
         for(var r:p.rows){
             int open=0;
-            for(var o:tracker.orders())if(o.open()&&o.planId.equals(p.id)&&o.product.equals(r.flip().id()))open++;
+            for(var o:currentOrders)if(o.planId.equals(p.id)&&o.product.equals(r.flip().id()))open++;
             count+=Math.max(p.status==Status.DONE?0:1,open);
         }
         return count;
