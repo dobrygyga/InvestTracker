@@ -279,7 +279,7 @@ public final class InvestTracker implements ClientModInitializer {
             w=(int)Math.round(scale*Dashboard.W);h=(int)Math.round(scale*Dashboard.H);
             left=(width-w)/2;top=(height-h)/2;
             long now=System.currentTimeMillis();
-            if(dirty || now-lastDraw>=500 || (now-lastDraw>=65 && (x!=hoverX||y!=hoverY))){
+            if(dirty || ui.auctionRefreshDue(now) || now-lastDraw>=500 || (now-lastDraw>=65 && (x!=hoverX||y!=hoverY))){
                 if(ui.tab==Dashboard.AFK||ui.tab==Dashboard.ORDERS||ui.tab==Dashboard.ANALYTICS)
                     settings.afk.purse=wallet(Minecraft.getInstance());
                 ui.render(surface.canvas,icons::icon,localX(x),localY(y),now);

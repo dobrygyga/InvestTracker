@@ -63,7 +63,7 @@ public final class OrderPanelTest {
         raw.addProperty("lastUpdated",NOW);
         var alt=new Bazaar.Flip("IRON","Iron",1000,1100,5000,425000,8.5,400000,
                 12,55,"Средняя",12,0,100000,100000);
-        market.bz.page=new Market.Page(NOW,1,1,List.of(alt),List.of(),market.options(ui.s),raw);
+        market.bz.page=new Market.Page(NOW,1,1,List.of(alt),Auctions.Sample.EMPTY,market.options(ui.s),raw);
         ui.orders.monitor(NOW);
         var flip=new Bazaar.Flip("ENCHANTED_COAL","Enchanted Coal",1200,1300,10000,830000,6.9,500000,
                 14,58,"Средняя",12,0,100000,100000);

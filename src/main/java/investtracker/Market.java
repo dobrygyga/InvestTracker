@@ -20,9 +20,12 @@ final class Market {
     record Options(int quantity,long budget,double tax,double ahFee,String taxSource){}
     // The raw response and its derived estimates are published in one volatile write.
     record Page(long updated, int size, int pages, List<Bazaar.Flip> flips,
-                List<Auctions.Deal> deals, Options options,JsonObject raw) {
+                Auctions.Sample bins, Options options,JsonObject raw) {
         boolean old(long now){return !fresh(updated,now);}
         boolean current(long now,Options expected){return !old(now)&&options.equals(expected);}
+        Auctions.Quotes quotes(long now,Options expected){
+            return current(now,expected)?bins.at(now):Auctions.Quotes.NONE;
+        }
     }
     static final class Feed {
         volatile Page page;
@@ -124,7 +127,7 @@ final class Market {
                         }
                     }
                     if(raw!=null&&(previous==null||previous.raw!=raw||!previous.options.equals(opt))){
-                        Page result=analyze(raw,auction,opt);
+                        Page result=analyze(raw,auction,opt,clock.getAsLong());
                         f.newest=result.updated;
                         f.page=result;
                     }
@@ -164,11 +167,14 @@ final class Market {
         }
     }
     static Page analyze(JsonObject raw,boolean auction,Options opt){
+        return analyze(raw,auction,opt,System.currentTimeMillis());
+    }
+    static Page analyze(JsonObject raw,boolean auction,Options opt,long now){
         long stamp=raw.get("lastUpdated").getAsLong();
         if(auction) return new Page(stamp,raw.getAsJsonArray("auctions").size(),
-            raw.get("totalPages").getAsInt(),List.of(),Auctions.analyze(raw,opt.budget,opt.ahFee),opt,raw);
+            raw.get("totalPages").getAsInt(),List.of(),Auctions.prepare(raw,opt.budget,opt.ahFee,now),opt,raw);
         return new Page(stamp,raw.getAsJsonObject("products").size(),1,
-            Bazaar.analyze(raw,opt.quantity,opt.tax,opt.budget),List.of(),opt,raw);
+            Bazaar.analyze(raw,opt.quantity,opt.tax,opt.budget),Auctions.Sample.EMPTY,opt,raw);
     }
     void close(){if(worker instanceof ExecutorService service)service.shutdownNow();}
 }

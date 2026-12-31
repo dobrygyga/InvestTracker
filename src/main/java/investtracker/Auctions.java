@@ -22,18 +22,80 @@ public final class Auctions {
 
     /** Prices in coins. ROI in percent. Samples counts distinct sellers, including the cheapest. */
     public record Deal(String name, String tier, String uuid, long price, long comparable,
-                       double profit, double roi, int samples, long end, String itemId) {}
+                       double profit, double roi, int samples, long end, String itemId) {
+        long resale(){return comparable-1;}
+    }
 
     private record Display(String name, String tier, String category, String lore) {}
     private record Listing(String uuid, String seller, long price, long end, String bytes) {}
+    private record Variant(String name,String tier,String itemId,List<Listing> lots){}
+
+    record Quotes(long asOf,long nextEnd,List<Deal> deals,Map<String,Integer> sellers){
+        static final Quotes NONE=new Quotes(0,Long.MAX_VALUE,List.of(),Map.of());
+        Deal find(String uuid){
+            for(var d:deals)if(d.uuid().equals(uuid))return d;
+            return null;
+        }
+    }
+
+    /** NBT and descriptions are matched once on the market worker. Only the
+     * remaining, price-sorted lots need to be checked at an expiry boundary. */
+    static final class Sample {
+        static final Sample EMPTY=new Sample(List.of(),0,0);
+        private final List<Variant> variants;
+        private final long budget;
+        private final double fee;
+        private volatile Quotes cached;
+
+        private Sample(List<Variant> variants,long budget,double fee){
+            this.variants=List.copyOf(variants);
+            this.budget=budget;
+            this.fee=fee;
+        }
+        Quotes at(long now){
+            if(variants.isEmpty())return Quotes.NONE;
+            var previous=cached;
+            if(previous!=null&&now>=previous.asOf()&&now<previous.nextEnd())return previous;
+            var deals=new ArrayList<Deal>();
+            var counts=new HashMap<String,Integer>();
+            long nextEnd=Long.MAX_VALUE;
+            for(var variant:variants){
+                Listing buy=null,second=null;
+                var sellers=new HashSet<String>();
+                for(var lot:variant.lots()){
+                    if(lot.end()<=now)continue;
+                    nextEnd=Math.min(nextEnd,lot.end());
+                    sellers.add(lot.seller());
+                    if(buy==null)buy=lot;
+                    else if(second==null)second=lot; // The same seller can also set the next price.
+                }
+                if(buy==null)continue;
+                int samples=sellers.size();
+                counts.put(buy.uuid(),samples);
+                if(samples<3||second==null||buy.price()>budget)continue;
+                double profit=(second.price()-1)*(1-fee)-buy.price();
+                if(profit>0)deals.add(new Deal(variant.name(),variant.tier(),buy.uuid(),buy.price(),
+                        second.price(),profit,profit/buy.price()*100,samples,buy.end(),variant.itemId()));
+            }
+            deals.sort(Comparator.comparingDouble(Deal::profit).reversed().thenComparing(Deal::uuid));
+            var result=new Quotes(now,nextEnd,List.copyOf(deals),Map.copyOf(counts));
+            cached=result;
+            return result;
+        }
+    }
 
     /** Fee is a user-configured fraction of a hypothetical resale, not an exact listing quote. */
     public static List<Deal> analyze(JsonObject root, long budget, double fee) {
-        if (budget <= 0 || !(fee >= 0 && fee < 1) || root == null ||
-                !root.has("auctions") || !root.get("auctions").isJsonArray() ||
-                (root.has("success") && !flag(root, "success"))) return List.of();
+        long now=System.currentTimeMillis();
+        return prepare(root,budget,fee,now).at(now).deals();
+    }
 
-        long now = System.currentTimeMillis();
+    static Sample prepare(JsonObject root,long budget,double fee,long now){
+        if (budget <= 0 || !(fee >= 0 && fee < 1) || root == null ||
+                number(root,"page",0)!=0 ||
+                !root.has("auctions") || !root.get("auctions").isJsonArray() ||
+                (root.has("success") && !flag(root, "success"))) return Sample.EMPTY;
+
         Set<String> seen = new HashSet<>();
         Map<Display, List<Listing>> groups = new HashMap<>();
         for (JsonElement row : root.getAsJsonArray("auctions")) {
@@ -56,7 +118,7 @@ public final class Auctions {
                     .add(new Listing(uuid, seller, price, end, data));
         }
 
-        List<Deal> result = new ArrayList<>();
+        List<Variant> result = new ArrayList<>();
         groups.forEach((display, matches) -> {
             if (matches.size() < 3) return;
             // Do the more expensive item check only where the displayed descriptions match.
@@ -71,21 +133,14 @@ public final class Auctions {
             }
             for (var variant : variants.entrySet()) {
                 List<Listing> lots = variant.getValue();
-                int samples = (int) lots.stream().map(Listing::seller).distinct().count();
-                if (samples < 3) continue;
-                lots.sort(Comparator.comparingLong(Listing::price));
-                Listing buy = lots.getFirst();
-                if (buy.price() > budget) continue;
-                // Any remaining cheaper listing, even from the same seller, caps the resale.
-                long next = lots.get(1).price();
-                double net = (next - 1) * (1 - fee) - buy.price();
-                if (net <= 0) continue;
-                result.add(new Deal(display.name(), display.tier(), buy.uuid(), buy.price(),
-                        next, net, net / buy.price() * 100, samples, buy.end(), variant.getKey().get("id")));
+                if(lots.size()<3)continue;
+                lots.sort(Comparator.comparingLong(Listing::price).thenComparing(Listing::uuid));
+                result.add(new Variant(display.name(),display.tier(),variant.getKey().get("id"),List.copyOf(lots)));
             }
         });
-        result.sort(Comparator.comparingDouble(Deal::profit).reversed().thenComparing(Deal::uuid));
-        return List.copyOf(result);
+        var sample=new Sample(result,budget,fee);
+        sample.at(now);
+        return sample;
     }
 
     private static String string(JsonObject object, String key) {

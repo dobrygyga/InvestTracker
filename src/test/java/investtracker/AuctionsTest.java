@@ -3,6 +3,7 @@ package investtracker;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import java.awt.image.BufferedImage;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -17,6 +18,7 @@ public final class AuctionsTest {
     private static final long END = System.currentTimeMillis() + 3_600_000L;
 
     public static void main(String[] args) throws Exception {
+        expiry();
         JsonObject a = lot("A", "one", 1000), b = lot("B", "two", 1501), c = lot("C", "three", 1700);
         JsonObject sample = market(c, a, b, a.deepCopy());
         var deals = Auctions.analyze(sample, 1000, .03);
@@ -72,6 +74,87 @@ public final class AuctionsTest {
             System.out.println("Active sample candidates: " + live.size());
             live.stream().limit(3).forEach(System.out::println);
         }
+    }
+
+    private static final long START=1_800_000_000_000L, EXPIRES=START+5000;
+    private static JsonObject sample(int size,int expires)throws IOException{
+        JsonObject[] lots=new JsonObject[size];
+        int[] prices={100,130,150,180};
+        for(int i=0;i<size;i++){
+            lots[i]=lot("lot"+i,"seller"+i,prices[i]);
+            lots[i].addProperty("end",i==expires?EXPIRES:START+300000);
+        }
+        var root=market(lots);
+        root.addProperty("page",0);
+        root.addProperty("totalPages",20);
+        root.addProperty("lastUpdated",START);
+        return root;
+    }
+
+    private static void expiry()throws Exception{
+        var settings=new Settings(null);
+        settings.ahFee=3;
+        var feed=new Market();
+        var frame=new BufferedImage(Dashboard.W,Dashboard.H,BufferedImage.TYPE_INT_ARGB);
+        try{
+            for(int count:new int[]{3,4})for(int expiring:new int[]{1,2,0}){
+                var options=feed.options(settings);
+                var page=Market.analyze(sample(count,expiring),true,options,START);
+                feed.ah.page=page;
+                var ui=new Dashboard(settings,new Session(),feed,()->{});
+                ui.switchMarket(true);
+                ui.render(frame,null,0,0,EXPIRES-1);
+                ui.click(710,423);
+                ui.render(frame,null,0,0,EXPIRES-1);
+                var before=ui.selectedBin();
+                check(before!=null&&before.uuid().equals("lot0")&&before.samples()==count,"open target");
+                check(before.comparable()==130&&before.resale()==129,"reference before expiry");
+                check(Math.abs(before.profit()-25.13)<.00001,"initial reserve");
+                check(!ui.auctionRefreshDue(EXPIRES-1)&&ui.auctionRefreshDue(EXPIRES),"refresh at boundary");
+                ui.render(frame,null,0,0,EXPIRES);
+                var after=ui.selectedBin();
+                var list=page.quotes(EXPIRES,options).deals();
+                check(page.updated()==START&&page.raw().get("lastUpdated").getAsLong()==START,"original stamp");
+                check(!ui.auctionRefreshDue(EXPIRES),"no repeated repaint at boundary");
+                if(count==3){
+                    check(after==null&&list.isEmpty(),"two sellers cannot support comparison");
+                }else if(expiring==0){
+                    check(after==null&&list.getFirst().uuid().equals("lot1"),"card cannot switch to successor");
+                }else{
+                    check(after!=null&&after.equals(list.getFirst())&&after.samples()==3,"same live comparison");
+                    long next=expiring==1?150:130;
+                    double net=(next-1)*.97-100;
+                    check(after.comparable()==next&&after.resale()==next-1,"new reference");
+                    check(Math.abs(after.profit()-net)<.00001&&Math.abs(after.roi()-net)<.00001,"repriced ROI");
+                }
+                ui.escape();
+                ui.render(frame,null,0,0,EXPIRES);ui.click(710,423);
+                check(list.isEmpty()?ui.selectedBin()==null:list.getFirst().equals(ui.selectedBin()),"rendered list");
+                check(ui.auctionRefreshDue(START+180001),"market expiry repaint");
+                ui.render(frame,null,0,0,START+180001);
+                check(ui.selectedBin()==null&&page.quotes(START+180001,options).deals().isEmpty(),"old market");
+            }
+            var duplicate=sample(4,3);
+            duplicate.getAsJsonArray("auctions").get(1).getAsJsonObject().addProperty("auctioneer","seller0");
+            var offers=Auctions.prepare(duplicate,100,.03,START);
+            check(offers.at(START).deals().getFirst().comparable()==130,"same seller sets second price");
+            check(offers.at(EXPIRES).deals().isEmpty(),"three lots, only two sellers");
+            var unprofitable=sample(4,1);
+            unprofitable.getAsJsonArray("auctions").get(1).getAsJsonObject().addProperty("starting_bid",101);
+            var hidden=Auctions.prepare(unprofitable,100,.03,START);
+            check(hidden.at(START).deals().isEmpty()&&hidden.at(EXPIRES).deals().getFirst().comparable()==150,
+                    "expiry can reveal a newly profitable offer");
+            var wrongPage=sample(3,1);wrongPage.addProperty("page",1);
+            check(Auctions.prepare(wrongPage,100,.03,START).at(START).deals().isEmpty(),"page zero only");
+            for(String id:List.of("PET","RING")){
+                var invalid=sample(3,1);
+                for(var entry:invalid.getAsJsonArray("auctions")){
+                    var row=entry.getAsJsonObject();
+                    row.addProperty("item_bytes",item(row.get("uuid").getAsString(),id,id.equals("PET")?1:64,false));
+                }
+                check(Auctions.prepare(invalid,100,.03,START).at(START).deals().isEmpty(),"reject entire "+id+" group");
+            }
+        }finally{feed.close();}
     }
 
     private static void check(boolean condition, String message) {

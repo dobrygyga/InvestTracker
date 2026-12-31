@@ -38,6 +38,7 @@ final class Dashboard {
     private long now;
     private Market.Page page;
     private Market.Page detailPage;
+    private Auctions.Quotes bins=Auctions.Quotes.NONE;
     private Session.Tax tax;
     private Session.Snapshot stats;
 
@@ -124,9 +125,15 @@ final class Dashboard {
         button(selected?buffer+"│":v,x,y,w,41,selected,()->{field=id;buffer="";});
     }
 
+    boolean auctionRefreshDue(long at){
+        return auction&&(page!=market.ah.page||at>=bins.nextEnd()||
+                page!=null&&page.old(at)!=page.old(now));
+    }
+
     void render(BufferedImage image, Function<String,BufferedImage> icons,int x,int y,long stamp){
         now=stamp;mx=x;my=y;
         page=market.feed(auction).page;
+        bins=auction&&page!=null?page.quotes(now,market.options(s)):Auctions.Quotes.NONE;
         if(detail==null)detailPage=null;
         tax=market.tax(s);
         stats=session.snapshot(auction,now);
@@ -243,6 +250,12 @@ final class Dashboard {
     private void titleLine(String name,String note){heading(name);p.text(note,301,300,20,GRAY);}
     private record Pick(String name, String id, String key, double profit,double roi,double score,
                         Bazaar.Flip flip,Auctions.Deal deal){}
+    private static Pick binPick(Auctions.Deal d){
+        return new Pick(d.name(),d.tier(),"ah."+d.name(),d.profit(),d.roi(),d.profit(),null,d);
+    }
+    Auctions.Deal selectedBin(){
+        return auction&&detail!=null&&detail.deal()!=null?bins.find(detail.deal().uuid()):null;
+    }
     private List<Pick> picks(){
         List<Pick> list=new ArrayList<>();
         if(page==null)return list;
@@ -251,7 +264,7 @@ final class Dashboard {
                     (liquidity==2 && !f.liquidity().equals("Высокая")))continue;
             list.add(new Pick(f.name(),f.id(),"bz."+f.id(),f.profit(),f.roi(),f.hourly(),f,null));
         }
-        for(var d:page.deals())if(d.end()>now)list.add(new Pick(d.name(),d.tier(),"ah."+d.name(),d.profit(),d.roi(),d.profit(),null,d));
+        for(var d:bins.deals())list.add(binPick(d));
         String search=query.toLowerCase(Locale.ROOT).trim();
         list.removeIf(v->v.roi()<s.minRoi || tab==3 && !s.favorites.contains(v.key())
                 || !(v.name()+" "+v.id()).toLowerCase(Locale.ROOT).contains(search));
@@ -318,7 +331,10 @@ final class Dashboard {
                 p.mid(duration(f.minMinutes(),f.maxMinutes()),cols[4],y,18,FG);
                 p.mid(money(v.score()),cols[5],y,20,ACC);
             }
-            hit(288,y-23,1160,46,()->{detail=v;detailPage=page;detailTime=page.updated();detailOptions=page.options();});
+            hit(288,y-23,1160,46,()->{
+                detail=v;
+                if(!auction){detailPage=page;detailTime=page.updated();detailOptions=page.options();}
+            });
         }
     }
     private void pager(int count){
@@ -337,6 +353,23 @@ final class Dashboard {
         p.text(label,x,y,18,GRAY);p.fit(value,x,y+31,23,color,542);
     }
     private void detailPanel(){
+        if(auction){
+            var live=selectedBin();
+            if(live==null){
+                var previous=detail.deal();
+                button("Назад",1270,231,151,43,false,()->detail=null);
+                p.fit(previous.name(),303,253,28,FG,895);
+                int sellers=bins.sellers().getOrDefault(previous.uuid(),0);
+                String reason=previous.end()<=now?"Срок выбранного BIN истёк":
+                        page==null||page.old(now)?"Нет свежего снимка Auction House":
+                        sellers>0&&sellers<3?"Продавцов в выборке "+sellers+" из необходимых 3":
+                        "Для этого лота нет актуального сравнения";
+                p.mid(reason,862,439,25,AMBER);
+                p.mid("Проверена только первая страница BIN. Вернись к списку предложений.",862,486,19,GRAY);
+                return;
+            }
+            detail=binPick(live);
+        }
         Pick v=detail;
         p.icon(auction?v.deal().itemId():v.id(),298,232,40);
         p.fit(v.name(),357,253,28,FG,600);
@@ -348,14 +381,16 @@ final class Dashboard {
         if(auction){
             var d=v.deal();
             info("Цена BIN",number(d.price()),0,0,FG);
-            info("Следующий BIN в выборке",number(d.comparable()),1,0,FG);
-            info("Прибыль при продаже на 1 монету дешевле",delta(v.profit()),0,1,GREEN);
+            info("Следующий BIN → цена перепродажи",number(d.comparable())+" → "+number(d.resale()),1,0,FG);
+            info("Ожидаемая прибыль после комиссий",delta(v.profit()),0,1,GREEN);
             info("ROI с резервом на комиссии",format("%.2f%%",v.roi()),1,1,ACC);
             info("Продавцов в выборке",number(d.samples()),0,2,FG);
-            info("Редкость",d.tier(),1,2,FG);
+            info("Редкость · до конца лота",d.tier()+"   ·   "+timer((d.end()-now-1)/1000+1),1,2,FG);
             info("ID аукциона",d.uuid(),0,3,FG);
-            info("Резерв на комиссии",number(detailOptions.ahFee()*100)+"%",1,3,GRAY);
-            p.text("Сравнение только по первой странице. Проверь весь рынок и свойства предмета в игре.",303,648,19,AMBER);
+            info("Резерв на комиссии",number(page.options().ahFee()*100)+"%",1,3,GRAY);
+            p.text("Только первая страница BIN. Цена перепродажи на 1 монету ниже следующего лота.",303,648,19,AMBER);
+            p.text("Снимок рынка   ·   "+Math.max(0,(now-page.updated())/1000)+" с назад   ·   Проверь доступность лота в игре.",303,699,18,GRAY);
+            return;
         }else{
             var f=v.flip();
             info("Buy Order за штуку",number(f.buy()),0,0,FG);
@@ -368,7 +403,7 @@ final class Dashboard {
             info("Ликвидность и индекс риска",f.liquidity()+"   ·   "+Math.round(f.risk())+" / 100",1,3,AMBER);
             p.fit("ID   "+f.id(),303,646,18,GRAY,1100);
         }
-        boolean stale=page==null||page!=detailPage||!page.current(now,market.options(s))||auction&&v.deal().end()<=now;
+        boolean stale=page==null||page!=detailPage||!page.current(now,market.options(s));
         p.text(stale?"Снимок изменился или устарел. Вернись к списку для новой оценки.":
                 "Снимок при открытии карточки   ·   "+Math.max(0,(now-detailTime)/1000)+" с назад",303,699,18,stale?AMBER:GRAY);
     }
@@ -443,7 +478,7 @@ final class Dashboard {
     private void summary(){
         heading(SIDE[tab]+"  /  "+(auction?"Auction House":"Bazaar"));
         if(tab==0){
-            info("Предложений до фильтров",page==null||!page.current(now,market.options(s))?"—":number(auction?page.deals().size():page.flips().size()),0,0,ACC);
+            info("Предложений до фильтров",page==null||!page.current(now,market.options(s))?"—":number(auction?bins.deals().size():page.flips().size()),0,0,ACC);
             info(auction?"Лотов в выборке":"Товаров в снимке",page==null?"—":number(page.size()),1,0,FG);
             info("Текущий рынок · открытые позиции",""+session.holdings(auction).size(),0,1,FG);
             info("Остаток по себестоимости",money(stats.invested()),1,1,FG);
