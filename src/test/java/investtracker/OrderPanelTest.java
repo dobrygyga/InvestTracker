@@ -54,16 +54,16 @@ public final class OrderPanelTest {
     private void draw(){ui.render(image,icons::icon,-1,-1,NOW);}
     private void click(int x,int y){draw();ui.click(x,y);}
     private AfkBook.Plan sampleMarket(){
-        market.bz.raw=com.google.gson.JsonParser.parseString("""
+        var raw=com.google.gson.JsonParser.parseString("""
                 {"products":{"ENCHANTED_COAL":{
                   "sell_summary":[{"pricePerUnit":1205,"amount":30000,"orders":1}],
                   "buy_summary":[{"pricePerUnit":1300.1,"amount":9000,"orders":4}],
                   "quick_status":{"sellMovingWeek":10080000,"buyMovingWeek":20160000}}}}
                 """).getAsJsonObject();
-        market.bz.raw.addProperty("lastUpdated",NOW);
+        raw.addProperty("lastUpdated",NOW);
         var alt=new Bazaar.Flip("IRON","Iron",1000,1100,5000,425000,8.5,400000,
                 12,55,"Средняя",12,0,100000,100000);
-        market.bz.page=new Market.Page(NOW,1,1,List.of(alt),List.of(),market.options(ui.s));
+        market.bz.page=new Market.Page(NOW,1,1,List.of(alt),List.of(),market.options(ui.s),raw);
         ui.orders.monitor(NOW);
         var flip=new Bazaar.Flip("ENCHANTED_COAL","Enchanted Coal",1200,1300,10000,830000,6.9,500000,
                 14,58,"Средняя",12,0,100000,100000);
@@ -91,7 +91,7 @@ public final class OrderPanelTest {
             rows.add(row("ENCHANTED_IRON",10+i,i%2==0,NOW-(i*2+2)*HOUR,7+i,"CLAIMED",true));
         }
         var plan=sampleMarket();
-        assert rows.getFirst().outbid && ui.orders.advice(rows.getFirst()).opportunity()>0;
+        assert rows.getFirst().outbid && ui.orders.advice(rows.getFirst(),NOW).opportunity()>0;
         draw();assert ui.maximum==3;
         preview(args,"orders",image);
         click(1390,693);assert ui.offset==3;

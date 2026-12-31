@@ -200,11 +200,14 @@ final class AfkPanel {
     }
 
     private JsonObject fresh(){
-        var raw=ui.market.bz.raw;
-        if(raw==null||!raw.has("lastUpdated"))return null;
-        long age=now-raw.get("lastUpdated").getAsLong();
-        if(age>180_000||age< -90_000)return null;
-        return raw;
+        var page=ui.market.bz.freshPage(now);
+        return page==null?null:page.raw();
+    }
+    private boolean validCalculation(Plan plan){
+        var page=ui.market.bz.freshPage(now);
+        var tax=ui.market.tax(ui.s);
+        return page!=null&&page.updated()==plan.calculatedFrom&&tax.rate()==plan.tax
+                &&tax.source().equals(plan.taxSource)&&plan.cost()<=book.budget()+.001;
     }
     private void changed(){ui.message("Портфель изменился. Открой его заново и повтори расчёт или сверку");}
     private void generate(){
@@ -223,20 +226,27 @@ final class AfkPanel {
         if(budget<1){ui.message("Проверь баланс и лимит или выбери «Вручную»");return;}
         JsonObject raw=fresh();
         if(raw==null){ui.message("Нужен свежий снимок Bazaar. Дождись обновления API");return;}
-        double tax=ui.s.tax(ui.market.quad);
+        var rule=ui.market.tax(ui.s);
+        double tax=rule.rate();
         List<Pick> locks=old==null?List.of():old.rows.stream().filter(r->r.locked).map(r->r.pick).toList();
         if(!locks.isEmpty() && old.tax!=tax){
             ui.message("Налог изменился. Сними замки для пересчёта");return;
         }
-        long start=now,oldStamp=old==null?0:old.stamp;
+        Map<Pick,Long> lockedAt=new HashMap<>();
+        if(old!=null)for(var row:old.rows)if(row.locked)lockedAt.put(row.pick,old.quoted(row));
+        long start=now;
         pending=CompletableFuture.supplyAsync(()->{
             var picks=AfkPlanner.plan(raw,budget,c.slots,c.minutes,tax,c.strategy,c.minRoi,c.maxRisk,locks);
             if(picks.isEmpty())return null;
             Plan plan=new Plan(c,start,raw.get("lastUpdated").getAsLong(),funds,tax,picks);
             if(base.id()!=null)plan.id=base.id();
             plan.origin=new Origin(base.scope(),plan.id,base.revision(),true);
-            if(!locks.isEmpty())plan.stamp=Math.min(plan.stamp,oldStamp);
-            for(var row:plan.rows)row.locked=locks.contains(row.pick);
+            plan.calculatedFrom=plan.stamp;plan.taxSource=rule.source();
+            for(var row:plan.rows)if(lockedAt.containsKey(row.pick)){
+                row.locked=true;
+                row.quoteAt=lockedAt.get(row.pick);
+                plan.stamp=Math.min(plan.stamp,row.quoteAt);
+            }
             return plan;
         });
     }
@@ -247,8 +257,7 @@ final class AfkPanel {
         finally{pending=null;}
         if(result==null){ui.message("Нет подходящих сделок. Проверь замки, бюджет, время и риск");return;}
         if(!book.matches(result.origin)||book.current!=null&&!book.current.id.equals(result.id)){changed();return;}
-        if(result.tax!=ui.s.tax(ui.market.quad)||now-result.stamp>180000&&result.rows.stream().noneMatch(r->r.locked)
-                ||result.cost()>book.budget()+.001||result.slots()>free()){
+        if(!validCalculation(result)||result.slots()>free()){
             ui.message("Условия изменились. Запусти расчёт ещё раз");return;
         }
         book.select(result);tab(1);
@@ -256,8 +265,8 @@ final class AfkPanel {
 
     private boolean save(Plan plan){
         if(plan.origin!=null&&!book.matches(plan.origin)){changed();return false;}
-        if(plan.origin!=null&&plan.origin.rebuild()&&(plan.tax!=ui.s.tax(ui.market.quad)||plan.cost()>book.budget()+.001)){
-            ui.message("Изменились бюджет или налог. Пересчитай портфель");return false;
+        if(plan.origin!=null&&plan.origin.rebuild()&&!validCalculation(plan)){
+            ui.message("Изменились цены, бюджет или налог. Пересчитай портфель");return false;
         }
         if(plan.slots()>book.free(ui.s.level) && plan.origin!=null&&plan.origin.rebuild()){
             ui.message("Проверь занятые слоты и уровень Bazaar Flipper");return false;
@@ -282,12 +291,14 @@ final class AfkPanel {
             p.symbol(11,1236,294,ACC);
         }
         else button("К сверке",1203,273,225,42,true,()->tab(3));
-        String[] labels={"Вложения","Остаток","Потенциал"};
+        var rule=ui.market.tax(ui.s);
+        boolean stale=plan.stale(now,rule);
+        String[] labels={"Вложения","Остаток",stale?"Устарело":"Потенциал"};
         String[] sums={money(plan.cost()),money(plan.funds-plan.cost()),delta(plan.potential())};
         for(int i=0;i<3;i++){
             int x=301+i*379;
             p.text(labels[i],x,344,19,GRAY);
-            p.bold(sums[i],x+140,344,24,i==2?GREEN:FG);
+            p.bold(sums[i],x+140,344,24,i==2?(stale?AMBER:GREEN):FG);
         }
         p.box(290,375,1153,39,7,BLOCK);
         String[] headings={"Кол-во","Закупка","Вложение","Прибыль ≈","AFK Score"};
@@ -304,7 +315,8 @@ final class AfkPanel {
             p.mid(number(f.quantity()),xs[0],y,19,FG);
             p.mid(number(f.buy()),xs[1],y,18,FG);
             p.mid(money(row.cost()),xs[2],y,19,FG);
-            p.mid(delta(f.profit()),xs[3],y,19,GREEN);
+            boolean expired=plan.stale(row,now,rule);
+            p.mid(expired?"Устарело":delta(f.profit()),xs[3],y,19,expired?AMBER:GREEN);
             p.mid(""+row.pick.score(),xs[4],y,20,ACC);
             p.lock(1411,y,row.locked,row.locked||ui.over(1385,y-22,53,44)?ACC:GRAY);
             p.line(299,y+23,1434,y+23,LINE,1);
@@ -317,7 +329,6 @@ final class AfkPanel {
                 ui.message(target.locked?"Замок сохранит партию и прежнюю оценку при пересборке":"Позиция разблокирована");
             });
         }
-        boolean stale=now-plan.stamp>180000 || plan.tax!=ui.s.tax(ui.market.quad);
         String note=stale?"Оценка устарела • сверь цены":plan.rows.stream().anyMatch(r->r.locked)?
             "Замки сохраняют старые цены": "Ордера выставляются вручную";
         p.text(note,ui.maximum>0?533:302,693,18,stale?AMBER:GRAY);
@@ -340,7 +351,10 @@ final class AfkPanel {
             p.fit(values[i],x,y+30,23,i==3?GREEN:i==7?RED:FG,535);
         }
         p.text("AFK Score "+row.pick.score()+" / 100    •    Относительная оценка сделки, не вероятность исполнения",302,655,18,ACC);
-        p.fit("План на момент расчёта   •   "+f.id()+"   •   Проверь цены перед выставлением",302,697,18,AMBER,1110);
+        var plan=book.current;
+        var label=plan==null||!plan.rows.contains(row)||plan.stale(row,now,ui.market.tax(ui.s))
+                ?"Оценка устарела":"План на момент расчёта";
+        p.fit(label+"   •   "+f.id()+"   •   Проверь цены перед выставлением",302,697,18,AMBER,1110);
     }
 
     private void portfolios(){
@@ -516,7 +530,7 @@ final class AfkPanel {
         p.mid(prices?"Прибыль ≈":"Всё",1362,384,17,GRAY);
         pages(plan.rows.size(),5,295,674);
         var raw=fresh();
-        double tax=ui.s.tax(ui.market.quad);
+        double tax=ui.market.tax(ui.s).rate();
         for(int i=ui.offset;i<Math.min(plan.rows.size(),ui.offset+5);i++){
             Position r=plan.rows.get(i);
             var f=r.flip();int y=430+49*(i-ui.offset);

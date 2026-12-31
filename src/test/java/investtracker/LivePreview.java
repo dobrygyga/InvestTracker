@@ -39,7 +39,7 @@ public final class LivePreview {
             for(var f:new Market.Feed[]{m.bz,m.ah}){
                 if(f.page==null)throw new IOException(f.error);
                 System.out.println(Instant.ofEpochMilli(f.page.updated())+" sample "+f.page.size()+" matches "+
-                        (f.page.flips().size()+f.page.deals().size())+" quad="+m.quad+" mayorKnown="+m.mayorKnown);
+                        (f.page.flips().size()+f.page.deals().size())+" tax="+m.tax(s));
             }
             render(d,"Bazaar");
             d.click(640,425);render(d,"Details");

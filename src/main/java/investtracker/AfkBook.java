@@ -93,6 +93,7 @@ final class AfkBook {
     static final class Position {
         final Pick pick;
         boolean locked;
+        long quoteAt; // Older portfolios have only Plan.stamp.
         int filled=-1; // Unchecked differs from an explicitly empty order.
         Integer manualFilled;
         double manualPaid;
@@ -129,7 +130,7 @@ final class AfkBook {
         double cost(){return flip().buy()*flip().quantity();}
         boolean valid(){
             var f=flip();
-            return f!=null && f.id()!=null && f.name()!=null && f.quantity()>0 && f.quantity()<=71680
+            return quoteAt>=0 && f!=null && f.id()!=null && f.name()!=null && f.quantity()>0 && f.quantity()<=71680
                     && f.buy()>0 && f.sell()>0 && Double.isFinite(cost()) && Double.isFinite(f.profit())
                     && !f.id().isBlank()&&!f.name().isBlank()&&f.liquidity()!=null
                     && f.risk()>=0&&f.risk()<=100&&f.buysWeek()>=0&&f.sellsWeek()>=0
@@ -148,6 +149,8 @@ final class AfkBook {
         String id=UUID.randomUUID().toString();
         Config options;
         long started, stamp, funds;
+        String taxSource;
+        transient long calculatedFrom;
         long revision;
         transient Origin origin;
         double tax;
@@ -156,13 +159,24 @@ final class AfkBook {
 
         Plan(Config c,long start,long stamp,long funds,double tax,List<Pick> picks){
             options=c.copy();started=start;this.stamp=stamp;this.funds=funds;this.tax=tax;
-            for(Pick pick:picks)rows.add(new Position(pick));
+            for(Pick pick:picks){
+                var row=new Position(pick);
+                row.quoteAt=stamp;rows.add(row);
+            }
+        }
+        long quoted(Position row){return row.quoteAt==0?stamp:row.quoteAt;}
+        boolean stale(Position row,long now,Session.Tax current){
+            return !Market.fresh(quoted(row),now)||tax!=current.rate()||!Objects.equals(taxSource,current.source());
+        }
+        boolean stale(long now,Session.Tax current){
+            return !Market.fresh(stamp,now)||rows.stream().anyMatch(r->stale(r,now,current));
         }
         Plan copy(){
             Plan q=new Plan(options,started,stamp,funds,tax,List.of());
-            q.id=id;q.status=status;q.revision=revision;
+            q.id=id;q.status=status;q.revision=revision;q.taxSource=taxSource;q.calculatedFrom=calculatedFrom;
             for(Position r:rows){
                 Position s=new Position(r.pick);
+                s.quoteAt=r.quoteAt;
                 s.locked=r.locked;s.filled=r.filled;s.booked=r.booked;s.paid=r.paid;
                 s.manualFilled=r.manualFilled;s.manualAt=r.manualAt;s.manualPaid=r.manualPaid;
                 s.archivedBought=r.archivedBought;s.archivedSold=r.archivedSold;s.archivedCost=r.archivedCost;

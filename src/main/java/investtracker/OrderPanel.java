@@ -88,8 +88,8 @@ final class OrderPanel {
     }
     private static String price(double v){return Double.isFinite(v)&&v>0?number(v):"—";}
     private static String estimate(int minutes){return minutes<=0?"—":minutes+" мин";}
-    private static boolean beaten(Order row){return row.outbid&&"ACTIVE".equals(row.state);}
-    private static String status(Order row){
+    private boolean beaten(Order row){return row.outbid&&ui.orders.advice(row,now)!=null;}
+    private String status(Order row){
         if(row.needsReview)return "Нужна сверка";
         return switch(row.state){
             case "ACTIVE" -> beaten(row)?"Перебит":"Активен";
@@ -100,7 +100,7 @@ final class OrderPanel {
             default -> "Нужна сверка";
         };
     }
-    private static int tone(Order row){
+    private int tone(Order row){
         if(row.needsReview)return AMBER;
         if(beaten(row))return RED;
         if("FILLED".equals(row.state))return GREEN;
@@ -175,7 +175,7 @@ final class OrderPanel {
             p.icon(icon(row),305,y-16,32);p.fit(row.item,349,y,19,FG,251);
             p.box(x[0]-35,y-15,70,30,8,row.buy?GREEN:AMBER);
             p.mid(row.buy?"BUY":"SELL",x[0],y,17,BG);
-            var advice=ui.orders.advice(row);
+            var advice=ui.orders.advice(row,now);
             p.label(price(row.price),x[1],y,18,FG,true,1,148);
             p.label(advice==null?"—":price(advice.best()),x[2],y,18,FG,true,1,151);
             progress(p,row,1069,y-6,132,12);
@@ -206,7 +206,7 @@ final class OrderPanel {
         p.line(855,440,855,632,LINE,1);
         p.bold("Параметры ордера",300,452,23,FG);
         p.bold("История ордера",884,452,23,FG);
-        var a=ui.orders.advice(row);
+        var a=ui.orders.advice(row,now);
         int left=Math.max(0,row.quantity-row.filled);
         String[] labels={"Моя цена","Лучшая цена",row.buy?"Осталось купить":"Осталось продать",row.buy?"В резерве":"Закупка за штуку"};
         String[] values={price(row.price),a==null?"—":price(a.best()),row.needsReview||row.filled<0?"—":number(left),
@@ -299,7 +299,7 @@ final class OrderPanel {
         p.icon(icon(row),918,232,40);
         p.fit(row.item+"   ·   "+(row.buy?"BUY":"SELL"),971,251,21,FG,460);
         action("Назад к ордеру",this::escape);
-        Advice a=ui.orders.advice(row);
+        Advice a=ui.orders.advice(row,now);
         if(a==null){
             p.mid("Сравнение сейчас недоступно",860,431,25,FG);
             p.mid("Проверь ордер и дождись свежего снимка Bazaar",860,480,19,GRAY);

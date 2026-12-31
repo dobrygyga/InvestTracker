@@ -37,6 +37,8 @@ final class Dashboard {
     int clickX;
     private long now;
     private Market.Page page;
+    private Market.Page detailPage;
+    private Session.Tax tax;
     private Session.Snapshot stats;
 
     Dashboard(Settings s,Session session,Market market,Runnable close){
@@ -92,7 +94,7 @@ final class Dashboard {
     }
     void message(String m){notice=m;notifyUntil=now+4500;}
     void changed(){
-        s.save();offset=0;session.setBazaarTax(s.observedTax(market.quad,market.mayorKnown));
+        s.save();offset=0;session.setBazaarTax(market.tax(s));
     }
     void click(int x,int y){
         clickX=x;afk.release();alertPanel.release();
@@ -125,6 +127,8 @@ final class Dashboard {
     void render(BufferedImage image, Function<String,BufferedImage> icons,int x,int y,long stamp){
         now=stamp;mx=x;my=y;
         page=market.feed(auction).page;
+        if(detail==null)detailPage=null;
+        tax=market.tax(s);
         stats=session.snapshot(auction,now);
         hits.clear();maximum=0;
         try(Paint paint=new Paint(image,icons)){
@@ -185,7 +189,7 @@ final class Dashboard {
         button("Сбросить",30,678,176,40,false,()->reset=true);
         String[] titles={"Бюджет",stats.estimated()?"Прибыль сессии ≈":"Прибыль сессии","Позиции",auction?"Резерв AH":"Налог Bazaar"};
         String[] values={money(s.budget),stats.unknown()?"—":delta(stats.profit()),""+session.holdings(auction).size(),
-                auction?s.ahFee+"%":number(s.tax(market.quad)*100)+"%"+(s.observedTax(market.quad,market.mayorKnown).known()?"":" *")};
+                auction?s.ahFee+"%":number(tax.rate()*100)+"%"+(tax.known()?"":" *")};
         if(tab==AFK){
             titles[0]=s.afk.config.wallet?"Кошелёк":"Лимит вручную";
             values[0]=s.afk.config.wallet?(s.afk.purse<0?"—":money(s.afk.purse)):money(s.afk.config.limit);
@@ -211,8 +215,11 @@ final class Dashboard {
         p.dot(36,760,6,f.busy?ACC:old||!f.error.isBlank()?AMBER:GREEN);
         p.text(status,55,760,17,FG);
         String msg=auction?"BIN · выборка, не весь рынок":"Доход и сроки — оценка, сверяй цены в игре";
-        if(s.derpy==0 && !market.mayorKnown && !auction) msg="* Мэр не подтверждён. Проверь налог в настройках";
-        if(!s.levelConfirmed&&!auction)msg="* Налог оценочный. Выбери свой уровень Bazaar Flipper в настройках";
+        if(!tax.known()&&!auction){
+            boolean mayorUnknown=tax.source().startsWith("MAYOR_UNKNOWN");
+            msg="* Налог оценочный • "+(mayorUnknown?"эффект мэра неизвестен":"")
+                    +(mayorUnknown&&!s.levelConfirmed?" • ":"")+(!s.levelConfirmed?"уровень Bazaar Flipper не подтверждён":"");
+        }
         if(field.equals("budget")||field.equals("quantity")||field.startsWith("afk."))msg="Новое значение • Enter — принять, Esc — отменить";
         if(tab==AFK&&s.afk.readError)msg="Файл портфелей повреждён. Сохранение отключено";
         if(orders.pendingCount()>0)msg="Сверка профиля • отложено операций: "+orders.pendingCount()+" • Управление данными";
@@ -275,8 +282,9 @@ final class Dashboard {
         int[] cols={310,696,834,1001,1209,1378};
         p.bold(auction?headers[0]:"Предмет  /  Партия",cols[0],378,18,GRAY);
         for(int i=1;i<6;i++)p.mid(headers[i],cols[i],378,18,i==5?ACC:GRAY);
-        if(page==null||!page.options().equals(market.options(s))){
-            blank(market.feed(auction).error.isEmpty()?"Загрузка данных Hypixel…":"Рынок недоступен. Повтор через 2 мин.");
+        if(page==null||!page.current(now,market.options(s))){
+            blank(page!=null&&page.old(now)?"Снимок устарел. Ждём обновления рынка":
+                    market.feed(auction).error.isEmpty()?"Обновление расчётов…":"Рынок недоступен. Ждём новых данных");
             return;
         }
         List<Pick> picks=picks();
@@ -308,7 +316,7 @@ final class Dashboard {
                 p.mid(duration(f.minMinutes(),f.maxMinutes()),cols[4],y,18,FG);
                 p.mid(money(v.score()),cols[5],y,20,ACC);
             }
-            hit(288,y-23,1160,46,()->{detail=v;detailTime=page.updated();detailOptions=page.options();});
+            hit(288,y-23,1160,46,()->{detail=v;detailPage=page;detailTime=page.updated();detailOptions=page.options();});
         }
     }
     private void pager(int count){
@@ -358,8 +366,7 @@ final class Dashboard {
             info("Ликвидность и индекс риска",f.liquidity()+"   ·   "+Math.round(f.risk())+" / 100",1,3,AMBER);
             p.fit("ID   "+f.id(),303,646,18,GRAY,1100);
         }
-        boolean stale=now-detailTime>180000 || page==null || page.updated()!=detailTime ||
-                !detailOptions.equals(market.options(s)) || auction && v.deal().end()<=now;
+        boolean stale=page==null||page!=detailPage||!page.current(now,market.options(s))||auction&&v.deal().end()<=now;
         p.text(stale?"Снимок изменился или устарел. Вернись к списку для новой оценки.":
                 "Снимок при открытии карточки   ·   "+Math.max(0,(now-detailTime)/1000)+" с назад",303,699,18,stale?AMBER:GRAY);
     }
@@ -434,7 +441,7 @@ final class Dashboard {
     private void summary(){
         heading(SIDE[tab]+"  /  "+(auction?"Auction House":"Bazaar"));
         if(tab==0){
-            info("Предложений до фильтров",page==null?"—":number(auction?page.deals().size():page.flips().size()),0,0,ACC);
+            info("Предложений до фильтров",page==null||!page.current(now,market.options(s))?"—":number(auction?page.deals().size():page.flips().size()),0,0,ACC);
             info(auction?"Лотов в выборке":"Товаров в снимке",page==null?"—":number(page.size()),1,0,FG);
             info("Текущий рынок · открытые позиции",""+session.holdings(auction).size(),0,1,FG);
             info("Остаток по себестоимости",money(stats.invested()),1,1,FG);

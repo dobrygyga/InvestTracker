@@ -33,6 +33,7 @@ public final class AfkPanelTest {
         ui=new Dashboard(s,new Session(),market,()->{});
         out=args.length==0?null:Files.createDirectories(Path.of(args[0]));
         JsonObject raw;
+        boolean quad=false;
         if(out==null){
             now=System.currentTimeMillis();
             raw=JsonParser.parseString("{\"products\":{}}").getAsJsonObject();
@@ -48,10 +49,9 @@ public final class AfkPanelTest {
             raw=JsonParser.parseString(Files.readString(Path.of(args[1]))).getAsJsonObject();
             now=raw.get("lastUpdated").getAsLong()+10000;
             market.itemIndex=ItemIcons.index(JsonParser.parseString(Files.readString(Path.of(args[2]))).getAsJsonObject());
-            market.quad=Market.quadrupled(JsonParser.parseString(Files.readString(Path.of(args[3]))).getAsJsonObject().getAsJsonObject("mayor"));
+            quad=Market.quadrupled(JsonParser.parseString(Files.readString(Path.of(args[3]))).getAsJsonObject().getAsJsonObject("mayor"));
         }
-        s.level=1;market.mayorKnown=true;
-        market.bz.raw=raw;
+        s.level=1;market.mayor=new Market.Mayor(quad,Long.MAX_VALUE);
         market.bz.page=Market.analyze(raw,false,market.options(s));
     }
     private void draw(){ui.render(frame,icons::icon,-1,-1,now);}
@@ -94,9 +94,22 @@ public final class AfkPanelTest {
         var old=book.current;
         assert old.rows.size()==5 && old.cost()<=45000000;
         click(1411,437);assert old.rows.getFirst().locked;
+        if(out==null){
+            now+=180001;
+            var fresh=market.bz.page.raw().deepCopy();fresh.addProperty("lastUpdated",now);
+            market.bz.page=Market.analyze(fresh,false,market.options(s));
+        }
         click(1304,295);waitForPlan(old);
         var first=book.current;
         assert first.id.equals(old.id) && first.rows.getFirst().pick.equals(old.rows.getFirst().pick);
+        if(out==null){
+            var tax=market.tax(s);
+            assert first.stamp==old.stamp&&first.stale(now,tax)&&first.stale(first.rows.getFirst(),now,tax);
+            assert !first.stale(first.rows.get(1),now,tax);
+            click(1411,437);
+            assert !first.rows.getFirst().locked&&first.stale(now,tax)&&first.stale(first.rows.getFirst(),now,tax);
+            click(1411,437);
+        }
         ui.notice="";capture("AFK-2");
         click(1102,688);assert book.saved.size()==1 && book.view==2;
         click(1211,297);assert book.current==null && book.free(1)==16;

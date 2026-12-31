@@ -51,7 +51,9 @@ public final class IntegrationTest {
         d.escape();draw.run();d.click(490,319);d.type("5");d.confirm();
         check(s.quantity==5,"New lot");
         m.bz.page=new Market.Page(now,1,1,List.of(new Bazaar.Flip("COAL","Coal",1,2,5,4,80,1,1,5,"Высокая",5,2,10,10)),
-                List.of(),m.options(s));
+                List.of(),m.options(s),JsonParser.parseString("{\"lastUpdated\":"+now+"}").getAsJsonObject());
+        d.render(frame,null,0,0,now+180001);d.click(720,426);draw.run();d.click(1000,250);
+        check(s.favorites.isEmpty(),"Expired result must not open");
         draw.run();d.click(720,426);draw.run();d.click(1000,250);
         check(new Settings(path).favorites.contains("bz.COAL"),"Open row and save favorite");
         d.escape();draw.run();d.click(810,250);d.type("c");d.type("о");d.backspace();

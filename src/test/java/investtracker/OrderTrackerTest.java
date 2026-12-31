@@ -38,18 +38,21 @@ public final class OrderTrackerTest {
         var o=t.orders().getFirst();
         assert o.planId.equals(p.id) && p.status==AfkBook.Status.BUYING;
         assert o.quantity==1000 && o.price==4 && o.filled==0 && p.rows.getFirst().filled==0;
-        market.bz.raw=JsonParser.parseString("""
+        var raw=JsonParser.parseString("""
                 {"products":{"COAL":{
                   "sell_summary":[{"pricePerUnit":4.2,"amount":5000,"orders":2}],
                   "buy_summary":[{"pricePerUnit":5,"amount":3000,"orders":1}],
                   "quick_status":{"sellMovingWeek":10080000,"buyMovingWeek":20160000}}}}
                 """).getAsJsonObject();
-        market.bz.raw.addProperty("lastUpdated",NOW);
+        raw.addProperty("lastUpdated",NOW);
+        market.bz.page=Market.analyze(raw,false,market.options(settings));
         t.monitor(NOW+100);
-        assert t.advice(o)!=null && o.outbid && o.filled==0;
+        assert t.advice(o,NOW+180000)!=null && o.outbid && o.filled==0;
+        assert t.advice(o,NOW+180001)==null;
+        settings.quantity++;assert t.advice(o,NOW+100)==null;settings.quantity--;
         assert t.alerts.notices.stream().anyMatch(n->n.kind==OUTBID);
         t.monitor(NOW+181000);
-        assert t.advice(o)==null && !o.outbid && o.filled==0;
+        assert t.advice(o,NOW+181000)==null && !o.outbid && o.filled==0;
         t.scan(List.of(partial(1)),NOW+182000);
         assert o.filled==400 && o.claimed==100 && !o.exact && p.rows.getFirst().filled==400;
         int entries=t.events(o.id).size();

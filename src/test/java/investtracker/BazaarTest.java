@@ -14,6 +14,7 @@ public final class BazaarTest {
 
     public static void main(String[] args) throws IOException {
         pricingAndExecution();
+        cycle();
         ranking();
         invalidBooks();
         if (args.length == 1) snapshot(JsonParser.parseString(Files.readString(Path.of(args[0]))).getAsJsonObject());
@@ -39,6 +40,22 @@ public final class BazaarTest {
         check(Bazaar.analyze(root, 100_000, TAX, BUDGET).isEmpty(), "insufficient visible depth");
         check(Bazaar.analyze(market(product(100, 101, 1_000_000, 1_000_000, 2)),
                 100, TAX, BUDGET).isEmpty(), "negative net profit");
+    }
+
+    private static void cycle(){
+        var book=JsonParser.parseString("""
+                {"sell_summary":[{"pricePerUnit":9.9,"amount":500,"orders":4}],
+                 "buy_summary":[{"pricePerUnit":12.1,"amount":500,"orders":4}],
+                 "quick_status":{"buyMovingWeek":1440000,"sellMovingWeek":1440000}}
+                """).getAsJsonObject();
+        var f=first(market(book),100,TAX,1000);
+        eq(10,f.buy());eq(12,f.sell());eq(185,f.profit());eq(18.5,f.roi());
+        // 2.1 minutes on each side, plus 30 seconds for the player's actions.
+        eq(3,f.minMinutes());eq(Math.ceil(4.7*(1.35+f.risk()/100)),f.maxMinutes());
+        book.getAsJsonArray("buy_summary").get(0).getAsJsonObject().addProperty("amount",100);
+        var thin=first(market(book),100,TAX,1000);
+        eq(f.roi(),thin.roi());
+        check(thin.risk()>f.risk(),"exit depth");
     }
 
     private static void ranking() {

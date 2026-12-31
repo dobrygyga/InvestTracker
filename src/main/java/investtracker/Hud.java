@@ -65,20 +65,26 @@ final class Hud {
     }
     private static void orders(Paint p,OrderTracker tracker,int maxSlots,Session.Snapshot s){
         int slots=0,ready=0,outbid=0,unknown=0;
+        long now=System.currentTimeMillis();
+        boolean incomplete=false;
         OrderTracker.Order latest=null;
         for(var row:tracker.orders()){
             if("UNKNOWN".equals(row.state))unknown++;
             if(!row.active())continue;
             slots++;
             if("FILLED".equals(row.state))ready++;
-            if(row.outbid && "ACTIVE".equals(row.state))outbid++;
+            if("ACTIVE".equals(row.state)){
+                if(tracker.advice(row,now)==null)incomplete=true;
+                else if(row.outbid)outbid++;
+            }
             if(latest==null || row.updated>latest.updated)latest=row;
         }
         p.line(20,166,380,166,0x494952,1);
         p.text("Ордера",20,190,21,FG);
         p.end(unknown>0?slots+"  ·  сверить "+unknown:slots+" / "+maxSlots,380,190,21,unknown>0?AMBER:FG);
         p.text("Заполнены",20,222,21,FG);p.end(""+ready,380,222,21,GREEN);
-        p.text("Перебиты",20,254,21,FG);p.end(""+outbid,380,254,21,outbid>0?RED:GRAY);
+        String count=incomplete?(outbid==0?"—":"≥ "+outbid):Integer.toString(outbid);
+        p.text("Перебиты",20,254,21,FG);p.end(count,380,254,21,outbid>0?RED:GRAY);
         p.line(20,278,380,278,0x494952,1);
         if(latest==null){
             if(unknown==0&&!s.item().isEmpty()){lastTrade(p,s,304);return;}

@@ -20,7 +20,7 @@ final class OrderAdvisor {
             JsonObject products=Bazaar.products(raw);
             if(products==null || !raw.has("lastUpdated") || !products.has(o.product))return null;
             long stamp=raw.get("lastUpdated").getAsLong();
-            if(stamp<=0 || stamp<now-180_000 || stamp>now+90_000)return null;
+            if(!Market.fresh(stamp,now))return null;
             var product=products.getAsJsonObject(o.product);
             Bazaar.Side bid=Bazaar.side(product,false), ask=Bazaar.side(product,true);
             if(bid==null || ask==null || bid.ticks()>=ask.ticks())return null;

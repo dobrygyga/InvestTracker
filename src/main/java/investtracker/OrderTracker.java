@@ -67,7 +67,6 @@ final class OrderTracker implements AutoCloseable {
     List<Alerts.Notice> signals(){return List.copyOf(signals);}
     String profile="local:offline",error="";
     private String runId=UUID.randomUUID().toString();
-    private long lastMarket;
     private Map<String,String> names=Map.of();
     private Map<String,String> catalog;
     private int productsCount=-1;
@@ -124,7 +123,7 @@ final class OrderTracker implements AutoCloseable {
         unresolved.clear();unresolved.addAll(from.unresolved);
         names=from.names;catalog=from.catalog;productsCount=from.productsCount;
         advice.clear();advice.putAll(from.advice);
-        lastMarket=from.lastMarket;lastTax=from.lastTax;lastPage=from.lastPage;refresh=from.refresh;
+        lastPage=from.lastPage;refresh=from.refresh;
         session.copyFrom(from.session);alerts.copyFrom(from.alerts,opening);
     }
     void commit(){
@@ -216,7 +215,11 @@ final class OrderTracker implements AutoCloseable {
     List<Event> events(String id){return history.getOrDefault(id,List.of());}
     int slots(){return (int)rows.stream().filter(Order::active).count();}
     boolean watching(){return observing()&&rows.stream().anyMatch(o->o.state.equals("ACTIVE"));}
-    Advice advice(Order o){return observing()&&!o.needsReview&&o.state.equals("ACTIVE")?advice.get(o.id):null;}
+    Advice advice(Order o,long now){
+        if(!observing()||o.needsReview||!o.state.equals("ACTIVE")||lastPage==null||
+                lastPage!=market.bz.page||!lastPage.current(now,market.options(settings)))return null;
+        return advice.get(o.id);
+    }
     // The account is part of the profile key. A new connection or restore invalidates
     // even callbacks whose displayed profile name happens to be the same.
     record Context(long connection,String profile,long database,long generation){}
@@ -300,7 +303,7 @@ final class OrderTracker implements AutoCloseable {
         loaded=null;
         session.onReset=null;session.onTrade=null;session.reset();
         runId=UUID.randomUUID().toString();
-        rows.clear();history.clear();unresolved.clear();advice.clear();lastMarket=0;alerts.reset();
+        rows.clear();history.clear();unresolved.clear();advice.clear();lastPage=null;alerts.reset();
         settings.afk.install(null,profile,false,null);
         onProfileChange.run();
     }
@@ -440,7 +443,8 @@ final class OrderTracker implements AutoCloseable {
         names=map;
     }
     private String product(String name){
-        var raw=Bazaar.products(market.bz.raw);
+        var page=market.bz.page;
+        var raw=page==null?null:Bazaar.products(page.raw());
         if(raw!=null)index(raw);
         return names.getOrDefault(key(name),"");
     }
@@ -543,7 +547,7 @@ final class OrderTracker implements AutoCloseable {
         alerts.send(Alerts.Kind.SYNC,o,"Прогресс расходится • проверь "+o.item,now);
     }
     void message(String text,long now){
-        receive(text,now,settings.observedTax(market.quad,market.mayorKnown));
+        receive(text,now,market.tax(settings));
     }
     private static boolean compatible(Order o,OrderParser.Event e){
         return o.buy==e.buy()&&o.item.equalsIgnoreCase(e.item())&&o.quantity==e.quantity()
@@ -962,25 +966,27 @@ final class OrderTracker implements AutoCloseable {
 
     void monitor(long now){
         if(!observing())return;
+        var expected=market.options(settings);
         if(queue!=null){
             if(queue.depth()>0)return;
-            int level=settings.level,derpy=settings.derpy;
-            queue.change(w->{w.settings.level=level;w.settings.derpy=derpy;w.monitor(now);});
+            queue.change(w->w.monitor(Math.max(now,System.currentTimeMillis()),expected));
             return;
         }
-        var raw=market.bz.raw;
-        if(raw==null||!raw.has("lastUpdated")||now-raw.get("lastUpdated").getAsLong()>180000){
-            advice.clear();for(var o:rows)o.outbid=false;lastMarket=0;return;
-        }
-        long time=raw.get("lastUpdated").getAsLong();
+        monitor(now,expected);
+    }
+    private void monitor(long now,Market.Options expected){
         var page=market.bz.page;
-        if(!refresh&&time==lastMarket&&catalog==market.itemNames&&lastTax==settings.tax(market.quad)&&page==lastPage)return;
+        if(page==null||!page.current(now,expected)){
+            advice.clear();for(var o:rows)o.outbid=false;lastPage=null;return;
+        }
+        var raw=page.raw();
+        if(!refresh&&catalog==market.itemNames&&page==lastPage)return;
         var products=Bazaar.products(raw);
         if(products==null)return;
         index(products);
-        lastMarket=time;lastTax=settings.tax(market.quad);refresh=false;advice.clear();
+        refresh=false;advice.clear();
         lastPage=page;
-        List<Bazaar.Flip> alternatives=page!=null&&page.updated()==time&&page.options().tax()==lastTax?page.flips():List.of();
+        List<Bazaar.Flip> alternatives=page.flips();
         for(var o:rows){
             if(!o.state.equals("ACTIVE")||o.needsReview)continue;
             if(o.product.isEmpty()){
@@ -992,7 +998,7 @@ final class OrderTracker implements AutoCloseable {
                 }
                 put("orders",o.id,o.updated,o);
             }
-            Advice a=OrderAdvisor.evaluate(o,raw,lastTax,rows,alternatives,now);
+            Advice a=OrderAdvisor.evaluate(o,raw,expected.tax(),rows,alternatives,now);
             if(a==null){o.outbid=false;continue;}
             advice.put(o.id,a);
             boolean was=o.outbid;
@@ -1001,6 +1007,5 @@ final class OrderTracker implements AutoCloseable {
             alerts.market(o,a,now);
         }
     }
-    private double lastTax;
     private Market.Page lastPage;
 }
