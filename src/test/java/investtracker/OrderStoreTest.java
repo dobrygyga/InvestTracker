@@ -13,6 +13,7 @@ public final class OrderStoreTest {
             invalidProfiles(dir.resolve("restore"));
             archive(dir.resolve("archive"));
             migration(dir.resolve("migration"));
+            exportRanges(dir.resolve("ranges"));
         }
         finally{
             try(var files=Files.walk(dir)){
@@ -25,6 +26,65 @@ public final class OrderStoreTest {
         var o=new OrderTracker.Order();
         o.id=id;o.updated=time;o.buy=!id.startsWith("=");o.item=item;o.quantity=100;o.filled=filled;o.source="  +1";
         return new Row(profile,"orders",id,time,OrderTracker.JSON.toJson(o));
+    }
+    // Controlled single-line fixtures include commas and escaped double quotes.
+    private static List<String> cells(String line){
+        var result=new ArrayList<String>();
+        var value=new StringBuilder();
+        boolean quoted=false;
+        for(int i=0;i<line.length();i++){
+            char ch=line.charAt(i);
+            if(ch=='"'){
+                if(quoted&&i+1<line.length()&&line.charAt(i+1)=='"'){value.append(ch);i++;}
+                else quoted=!quoted;
+            }else if(ch==','&&!quoted){
+                result.add(value.toString());value.setLength(0);
+            }else value.append(ch);
+        }
+        assert !quoted;
+        result.add(value.toString());return result;
+    }
+    private static void exportRanges(Path dir)throws Exception{
+        var keys=List.of("test:apple","test:pear");
+        try(var db=new OrderStore(dir)){
+            for(String key:keys){
+                String item=key.equals(keys.getFirst())?"Уголь, \"ночь\"":"Железо, \"день\"";
+                for(int time=9;time<=13;time++){
+                    var trade=new Session.Trade(false,true,item,time,4*time,time);
+                    var json=OrderTracker.JSON.toJsonTree(trade).getAsJsonObject();
+                    if(time==11)json.addProperty("moneyPrecision","APPROXIMATE");
+                    if(time==12)json.remove("moneyPrecision");
+                    db.put(new Row(key,"transactions","tx-"+time,time,json.toString()));
+                }
+                db.put(order(key,"different-type",11,0,item));
+            }
+        }
+        try(var db=new OrderStore(dir)){
+            for(String key:keys){
+                var json=JsonParser.parseString(Files.readString(db.export(key,"transactions",10,13,false))).getAsJsonArray();
+                var csv=Files.readAllLines(db.export(key,"transactions",10,13,true));
+                assert json.size()==3&&csv.size()==4;
+                var header=cells(csv.getFirst().replace("\ufeff",""));
+                for(int i=0;i<3;i++){
+                    int time=i+10;
+                    var row=json.get(i).getAsJsonObject();
+                    var data=row.getAsJsonObject("data");
+                    var values=cells(csv.get(i+1));
+                    assert header.size()==values.size();
+                    assert row.get("profile").getAsString().equals(key)&&row.get("type").getAsString().equals("transactions");
+                    assert row.get("time").getAsInt()==time&&row.get("id").getAsString().equals("tx-"+time);
+                    assert data.get("item").getAsString().equals(key.equals(keys.getFirst())?"Уголь, \"ночь\"":"Железо, \"день\"");
+                    assert data.get("moneyPrecision").getAsString().equals(List.of("EXACT","APPROXIMATE","UNKNOWN").get(i));
+                    assert data.get("taxSource").getAsString().equals("UNKNOWN");
+                    assert data.get("quantity").getAsInt()==time&&data.get("amount").getAsDouble()==4*time;
+                    assert JsonParser.parseString(values.get(header.indexOf("json"))).equals(data);
+                    for(String field:List.of("profile","type","id","time"))
+                        assert row.get(field).getAsString().equals(values.get(header.indexOf(field)));
+                    for(String field:List.of("item","quantity","amount","time","moneyPrecision","taxSource"))
+                        assert data.get(field).getAsString().equals(values.get(header.indexOf("data."+field)));
+                }
+            }
+        }
     }
     private static void sql(Path file,String sql)throws Exception{
         try(var db=new org.sqlite.JDBC().connect("jdbc:sqlite:"+file.toUri().toASCIIString(),new Properties());
