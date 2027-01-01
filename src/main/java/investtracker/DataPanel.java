@@ -211,6 +211,7 @@ final class DataPanel {
             p.mid("Проверь имя в игре и нажми «Указать профиль»",857,510,19,GRAY);
             return;
         }
+        if(ui.orders.loading()){p.mid("Загружаю данные профиля…",857,459,25,ACC);return;}
         if(!available&&summary!=null){p.mid("Читаю сводку SQLite…",857,459,25,ACC);return;}
         if(!available){
             p.fit(ui.orders.error.isEmpty()?"База SQLite недоступна":ui.orders.error,302,459,23,AMBER,1110);

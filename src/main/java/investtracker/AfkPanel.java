@@ -264,6 +264,9 @@ final class AfkPanel {
     }
 
     private boolean save(Plan plan){
+        if(ui.orders.async()&&ui.orders.ready()&&ui.orders.profile.equals("local:offline")){
+            ui.message("Для сохранения портфеля нужен профиль SkyBlock");return false;
+        }
         if(plan.origin!=null&&!book.matches(plan.origin)){changed();return false;}
         if(plan.origin!=null&&plan.origin.rebuild()&&!validCalculation(plan)){
             ui.message("Изменились цены, бюджет или налог. Пересчитай портфель");return false;

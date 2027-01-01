@@ -119,6 +119,9 @@ final class OrderTracker implements AutoCloseable {
     }
     void start(Path dir){
         queue=new LedgerQueue(this,dir,settings.path);
+        // A fresh client is already offline, so disconnect() won't trigger a load.
+        // Queue it behind the database open with the usual profile/connection guard.
+        reload();
     }
     void tick(){
         if(queue!=null){
@@ -384,7 +387,8 @@ final class OrderTracker implements AutoCloseable {
     void loadFailed(Context request){
         if(!current(request)||!loading)return;
         resetView();loading=false;
-        error="Данные профиля недоступны • выбери профиль ещё раз";
+        // The preceding open may have reported a more specific SQLite failure.
+        if(error.isEmpty())error="Данные профиля недоступны • выбери профиль ещё раз";
     }
     // Called on the client thread. No callbacks or visible rows until the entire
     // snapshot has been decoded and the original request is still current.

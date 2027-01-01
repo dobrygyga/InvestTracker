@@ -17,11 +17,54 @@ public final class LedgerQueueTest {
     private int signals;
     LedgerQueueTest(Path dir){this.dir=dir;}
     private void idle()throws Exception{
+        idle(t);
+    }
+    private static void idle(OrderTracker t)throws Exception{
         long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(12);
         while(t.queue.depth()!=0){
             if(System.nanoTime()>deadline)throw new AssertionError("queue stalled "+t.error);
             t.tick();Thread.sleep(2);
         }
+    }
+    private static void offlineStartup(Path root)throws Exception{
+        var dir=root.resolve("investtracker");
+        var market=new Market();
+        try{
+            for(int run=0;run<2;run++){
+                var settings=new Settings(root.resolve("investtracker.properties"));
+                try(var tracker=new OrderTracker(settings,new Session(),market)){
+                    tracker.start(dir);
+                    tracker.disconnect();idle(tracker);
+                    assert tracker.ready()&&!settings.afk.readError:tracker.error;
+                    assert tracker.profile.equals("local:offline")&&!tracker.observing();
+                    assert tracker.orders().isEmpty()&&settings.afk.saved.isEmpty();
+                    assert tracker.store.count("local:offline",null)==0;
+                    long generation=tracker.generation();
+                    tracker.disconnect();tracker.tick();
+                    assert tracker.generation()==generation&&tracker.queue.depth()==0;
+                    if(run==0){
+                        tracker.connect("test");tracker.detect("apple",true);idle(tracker);
+                        tracker.receive("[Bazaar] Buy Order Setup! 500x Coal for 2,000 coins.",NOW,.0125);
+                        idle(tracker);
+                        assert tracker.observing()&&tracker.orders().size()==1;
+                        tracker.disconnect();idle(tracker);
+                        assert tracker.ready()&&!tracker.observing()&&tracker.orders().isEmpty();
+                    }
+                    assert tracker.store.count(A,"orders")==1;
+                }
+            }
+            // Invalid schema must still report the original database error.
+            try(var db=new org.sqlite.JDBC().connect("jdbc:sqlite:"+dir.resolve("investtracker.db").toUri().toASCIIString(),new Properties());
+                var sql=db.createStatement()){
+                sql.execute("PRAGMA user_version=999");
+            }
+            var settings=new Settings(root.resolve("investtracker.properties"));
+            try(var tracker=new OrderTracker(settings,new Session(),market)){
+                tracker.start(dir);idle(tracker);
+                assert !tracker.ready()&&!tracker.loading()&&settings.afk.readError;
+                assert tracker.error.contains("Несовместимая версия базы"):tracker.error;
+            }
+        }finally{market.close();}
     }
     private Connection connection()throws Exception{
         return new org.sqlite.JDBC().connect("jdbc:sqlite:"+dir.resolve("investtracker.db").toUri().toASCIIString(),new Properties());
@@ -103,6 +146,7 @@ public final class LedgerQueueTest {
         Path dir=Files.createTempDirectory("ledger-queue");
         var test=new LedgerQueueTest(dir);
         try{
+            offlineStartup(dir.resolve("offline"));
             try{test.run();}finally{test.t.close();test.market.close();}
             try(var db=new OrderStore(dir)){
                 assert db.count(A,"transactions")==4;
